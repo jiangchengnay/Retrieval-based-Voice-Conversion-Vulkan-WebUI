@@ -26,7 +26,7 @@ from .mel import log_mel_spectrogram, mel_filter_bank, mel_spectrogram
 from .resample import resample
 from .utils import hz_to_mel, mel_to_hz, peak_normalize, vad_simple
 
-__version__ = "0.0.1"
+__version__ = "0.1.0"
 
 __all__ = [
     # 音频 IO

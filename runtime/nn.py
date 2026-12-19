@@ -44,9 +44,18 @@ if _NUMBA_OK:
         return out
 
 def traced(name):
-    """占位装饰器（无 profiling 时零开销直通）。"""
+    """CPU(numpy) 算子计时装饰器（RVC_PROFILE=1 时启用）。"""
+    from runtime import profiler
+    if not profiler.enabled():
+        def _noop(fn):
+            return fn
+        return _noop
+
     def _deco(fn):
-        return fn
+        def _wrap(*a, **k):
+            with profiler.profile_op(name):
+                return fn(*a, **k)
+        return _wrap
     return _deco
 
 

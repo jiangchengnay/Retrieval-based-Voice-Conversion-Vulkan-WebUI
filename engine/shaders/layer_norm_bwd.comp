@@ -1,0 +1,199 @@
+// op45 layer_norm backward (numpy-pairwise-aligned reductions).
+// Reductions replicate numpy recursive pairwise summation order exactly
+// (loops.c.src: n<8 serial; n<=128 = 8 accumulators; else split n2=floor(n/2)
+// rounded down to multiple of 8, recurse). All arithmetic is precise
+// (NoContraction) so no a*b+c is fused into an FMA -- matching numpy f64
+// separately-rounded ops bit-for-bit.
+//   mode 0 (gx): one thread per row.
+//   mode 1 (ggamma) / mode 2 (gbeta): one thread per col, pw_col reduces rows
+//     (pairwise over rows, matching numpy's axis=(0,1) sum); per-row mean/inv
+//     recomputed inline (no shared → no rows limit).
+// RVC_F32: accumulate in float (fast, non-bit-exact). Default: double.
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float64 : enable
+
+#ifdef RVC_F32
+#define REAL float
+#define R2(x) float(x)
+#else
+#define REAL double
+#define R2(x) double(x)
+#endif
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BGO { float go[]; };
+layout(set = 0, binding = 1) readonly buffer BX  { float x[]; };
+layout(set = 0, binding = 2) readonly buffer BG  { float gamma[]; };
+layout(set = 0, binding = 3) buffer BO { float out_data[]; };
+
+layout(push_constant) uniform PC {
+    uint rows;
+    uint cols;
+    uint eps_bits;
+    uint mode;
+} pc;
+
+// 前向声明（col_elem 内联重算 mean/inv 需要）
+precise REAL pw_row(uint base, uint n, uint mode, REAL mean, REAL inv);
+
+precise REAL row_elem(uint base, uint k, uint mode, REAL mean, REAL inv) {
+    precise uint f = base + k;
+    precise REAL xv = R2(x[f]);
+    if (mode == 0u) return xv;
+    if (mode == 1u) { precise REAL d = xv - mean; return d * d; }
+    if (mode == 2u) return R2(go[f]) * R2(gamma[k]);
+    precise REAL xh = (xv - mean) * inv;
+    precise REAL gg = R2(go[f]) * R2(gamma[k]);
+    return gg * xh;
+}
+
+// 逐行内联重算 mean/inv（pairwise），no shared → 无 rows 上限。
+precise REAL col_elem(uint c, uint k, uint mode, uint cols, REAL eps) {
+    precise uint f = k * cols + c;
+    if (mode == 4u) return R2(go[f]);
+    precise uint base = k * cols;
+    precise REAL mean = pw_row(base, cols, 0u, R2(0.0), R2(0.0)) / R2(cols);
+    precise REAL var = pw_row(base, cols, 1u, mean, R2(0.0)) / R2(cols);
+    precise REAL inv = R2(1.0) / sqrt(var + eps);
+    precise REAL xh = (R2(x[f]) - mean) * inv;
+    precise REAL g = R2(go[f]);
+    return g * xh;
+}
+
+precise REAL pw_row(uint base, uint n, uint mode, REAL mean, REAL inv) {
+    uint ts[64]; uint tl[64]; uint tk[64]; precise REAL vs[64];
+    uint tsp = 0u; uint vsp = 0u;
+    ts[0] = 0u; tl[0] = n; tk[0] = 0u; tsp = 1u;
+    while (tsp > 0u) {
+        tsp--;
+        if (tk[tsp] == 1u) {
+            precise REAL r = vs[vsp - 1u]; vsp--;
+            precise REAL l = vs[vsp - 1u]; vsp--;
+            vs[vsp] = l + r; vsp++;
+        } else {
+            uint s = ts[tsp]; uint len = tl[tsp];
+            if (len < 8u) {
+                precise REAL r = row_elem(base, s, mode, mean, inv);
+                for (uint i = 1u; i < len; i++) r = r + row_elem(base, s + i, mode, mean, inv);
+                vs[vsp] = r; vsp++;
+            } else if (len <= 128u) {
+                precise REAL r0 = row_elem(base, s, mode, mean, inv);
+                precise REAL r1 = row_elem(base, s+1u, mode, mean, inv);
+                precise REAL r2 = row_elem(base, s+2u, mode, mean, inv);
+                precise REAL r3 = row_elem(base, s+3u, mode, mean, inv);
+                precise REAL r4 = row_elem(base, s+4u, mode, mean, inv);
+                precise REAL r5 = row_elem(base, s+5u, mode, mean, inv);
+                precise REAL r6 = row_elem(base, s+6u, mode, mean, inv);
+                precise REAL r7 = row_elem(base, s+7u, mode, mean, inv);
+                uint i = 8u;
+                while (i <= len - 8u) {
+                    r0 = r0 + row_elem(base, s+i, mode, mean, inv);
+                    r1 = r1 + row_elem(base, s+i+1u, mode, mean, inv);
+                    r2 = r2 + row_elem(base, s+i+2u, mode, mean, inv);
+                    r3 = r3 + row_elem(base, s+i+3u, mode, mean, inv);
+                    r4 = r4 + row_elem(base, s+i+4u, mode, mean, inv);
+                    r5 = r5 + row_elem(base, s+i+5u, mode, mean, inv);
+                    r6 = r6 + row_elem(base, s+i+6u, mode, mean, inv);
+                    r7 = r7 + row_elem(base, s+i+7u, mode, mean, inv);
+                    i += 8u;
+                }
+                precise REAL res = ((r0 + r1) + (r2 + r3)) + ((r4 + r5) + (r6 + r7));
+                while (i < len) { res = res + row_elem(base, s+i, mode, mean, inv); i++; }
+                vs[vsp] = res; vsp++;
+            } else {
+                uint n2 = len / 2u; n2 -= n2 % 8u;
+                tk[tsp] = 1u; ts[tsp] = 0u; tl[tsp] = 0u; tsp++;
+                ts[tsp] = s + n2; tl[tsp] = len - n2; tk[tsp] = 0u; tsp++;
+                ts[tsp] = s; tl[tsp] = n2; tk[tsp] = 0u; tsp++;
+            }
+        }
+    }
+    return vs[0];
+}
+
+precise REAL pw_col(uint c, uint n, uint mode, uint cols, REAL eps) {
+    uint ts[64]; uint tl[64]; uint tk[64]; precise REAL vs[64];
+    uint tsp = 0u; uint vsp = 0u;
+    ts[0] = 0u; tl[0] = n; tk[0] = 0u; tsp = 1u;
+    while (tsp > 0u) {
+        tsp--;
+        if (tk[tsp] == 1u) {
+            precise REAL r = vs[vsp - 1u]; vsp--;
+            precise REAL l = vs[vsp - 1u]; vsp--;
+            vs[vsp] = l + r; vsp++;
+        } else {
+            uint s = ts[tsp]; uint len = tl[tsp];
+            if (len < 8u) {
+                precise REAL r = col_elem(c, s, mode, cols, eps);
+                for (uint i = 1u; i < len; i++) r = r + col_elem(c, s + i, mode, cols, eps);
+                vs[vsp] = r; vsp++;
+            } else if (len <= 128u) {
+                precise REAL r0 = col_elem(c, s, mode, cols, eps);
+                precise REAL r1 = col_elem(c, s+1u, mode, cols, eps);
+                precise REAL r2 = col_elem(c, s+2u, mode, cols, eps);
+                precise REAL r3 = col_elem(c, s+3u, mode, cols, eps);
+                precise REAL r4 = col_elem(c, s+4u, mode, cols, eps);
+                precise REAL r5 = col_elem(c, s+5u, mode, cols, eps);
+                precise REAL r6 = col_elem(c, s+6u, mode, cols, eps);
+                precise REAL r7 = col_elem(c, s+7u, mode, cols, eps);
+                uint i = 8u;
+                while (i <= len - 8u) {
+                    r0 = r0 + col_elem(c, s+i, mode, cols, eps);
+                    r1 = r1 + col_elem(c, s+i+1u, mode, cols, eps);
+                    r2 = r2 + col_elem(c, s+i+2u, mode, cols, eps);
+                    r3 = r3 + col_elem(c, s+i+3u, mode, cols, eps);
+                    r4 = r4 + col_elem(c, s+i+4u, mode, cols, eps);
+                    r5 = r5 + col_elem(c, s+i+5u, mode, cols, eps);
+                    r6 = r6 + col_elem(c, s+i+6u, mode, cols, eps);
+                    r7 = r7 + col_elem(c, s+i+7u, mode, cols, eps);
+                    i += 8u;
+                }
+                precise REAL res = ((r0 + r1) + (r2 + r3)) + ((r4 + r5) + (r6 + r7));
+                while (i < len) { res = res + col_elem(c, s+i, mode, cols, eps); i++; }
+                vs[vsp] = res; vsp++;
+            } else {
+                uint n2 = len / 2u; n2 -= n2 % 8u;
+                tk[tsp] = 1u; ts[tsp] = 0u; tl[tsp] = 0u; tsp++;
+                ts[tsp] = s + n2; tl[tsp] = len - n2; tk[tsp] = 0u; tsp++;
+                ts[tsp] = s; tl[tsp] = n2; tk[tsp] = 0u; tsp++;
+            }
+        }
+    }
+    return vs[0];
+}
+
+void main() {
+    const uint lid = gl_LocalInvocationID.x;
+    const uint wg = gl_WorkGroupID.x;
+    const REAL eps = R2(uintBitsToFloat(pc.eps_bits));
+
+    if (pc.mode == 0u) {
+        const uint row = wg * 256u + lid;
+        if (row >= pc.rows) return;
+        const uint base = row * pc.cols;
+        precise REAL mean = pw_row(base, pc.cols, 0u, R2(0.0), R2(0.0)) / R2(pc.cols);
+        precise REAL var = pw_row(base, pc.cols, 1u, mean, R2(0.0)) / R2(pc.cols);
+        precise REAL inv = R2(1.0) / sqrt(var + eps);
+        precise REAL gmean = pw_row(base, pc.cols, 2u, R2(0.0), R2(0.0)) / R2(pc.cols);
+        precise REAL gqmean = pw_row(base, pc.cols, 3u, mean, inv) / R2(pc.cols);
+        for (uint i = 0u; i < pc.cols; i++) {
+            precise REAL xh = (R2(x[base + i]) - mean) * inv;
+            precise REAL g = R2(go[base + i]) * R2(gamma[i]);
+            precise REAL t = g - gmean;
+            precise REAL u = xh * gqmean;
+            precise REAL r = t - u;
+            out_data[base + i] = float(inv * r);
+        }
+        return;
+    }
+
+    // mode1/2：一列一线程，pw_col 复刻 numpy 逐列 pairwise over rows（no shared
+    // → 无 rows 上限）。col_elem 内联重算每行 mean/inv（pairwise）。
+    const uint c = wg * 256u + lid;
+    if (c >= pc.cols) return;
+    precise REAL acc;
+    if (pc.mode == 1u) acc = pw_col(c, pc.rows, 5u, pc.cols, eps);
+    else acc = pw_col(c, pc.rows, 4u, pc.cols, eps);
+    out_data[c] = float(acc);
+}

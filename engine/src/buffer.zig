@@ -247,6 +247,7 @@ fn createBuffer(
     mai.memoryTypeIndex = try findMemoryType(ctx.physical_device, req.memoryTypeBits, properties);
 
     var memory: c.VkDeviceMemory = null;
+    try vk.checkAllocSize(ctx, req.size, mai.memoryTypeIndex);
     try vk.check(c.vkAllocateMemory(ctx.device, &mai, null, &memory));
     errdefer c.vkFreeMemory(ctx.device, memory, null);
 

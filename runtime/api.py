@@ -1,5 +1,7 @@
 # -*- coding: utf-8 -*-
-"""RVC-Vulkan HTTP API 服务（T51）。
+"""RVC-Vulkan HTTP API 服务。
+
+NOTE: Web UI availability is UNKNOWN and has NOT been end-to-end tested in v0.7.0-alpha.
 
 用法：
     python -m runtime.api --port 8000
@@ -39,7 +41,7 @@ _STATIC_HTML = os.path.join(_STATIC_DIR, "index.html")
 _OUTPUT_DIR = os.path.join(APP_ROOT, "输出")
 os.makedirs(_OUTPUT_DIR, exist_ok=True)
 
-app = FastAPI(title="RVC-Vulkan", version="0.0.1", description="去 CUDA 化 RVC 变声服务")
+app = FastAPI(title="RVC-Vulkan", version="0.1.0", description="去 CUDA 化 RVC 变声服务")
 
 
 # P1-005：全局未捕获业务异常兜底——各路由虽有局部 try/except，但漏网的

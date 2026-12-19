@@ -1,0 +1,61 @@
+// Concat along ONE axis: out = concat(a, b, axis). Pure gather/copy — bit-exact.
+// One thread per output element.
+//   out_shape[i] = a_shape[i] + (i==axis ? b_shape[i] : 0)   (其余维 a==b)
+// 输出元素落在 axis < a_shape[axis] 区段取 a，否则取 b（axis 坐标减去 a_shape[axis]）。
+//
+// Push: ndim, axis, a_shape[4], b_shape[4]  (10 u32)
+//   total_out 由图内推导（= prod(out_shape)），不占槽。
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BA { float a[]; };
+layout(set = 0, binding = 1) readonly buffer BB { float b[]; };
+layout(set = 0, binding = 2) buffer BO { float o[]; };
+
+layout(push_constant) uniform PC {
+    uint ndim;
+    uint axis;
+    uint a_shape[4];
+    uint b_shape[4];
+    uint total;
+} pc;
+
+void main() {
+    const uint gid = gl_GlobalInvocationID.x;
+    if (gid >= pc.total) return;
+
+    // out_shape
+    uint oshape[4];
+    for (uint i = 0u; i < pc.ndim; ++i) {
+        oshape[i] = pc.a_shape[i] + (i == pc.axis ? pc.b_shape[i] : 0u);
+    }
+    // decompose gid -> multi-index (out, row-major)
+    uint multi[4];
+    uint rem = gid;
+    for (int i = int(pc.ndim) - 1; i >= 0; --i) {
+        const uint iu = uint(i);
+        multi[iu] = rem % oshape[iu];
+        rem /= oshape[iu];
+    }
+    const uint ax = multi[pc.axis];
+    // flat offset in chosen source
+    uint off = 0u;
+    uint stride = 1u;
+    if (ax < pc.a_shape[pc.axis]) {
+        for (int i = int(pc.ndim) - 1; i >= 0; --i) {
+            const uint iu = uint(i);
+            off += multi[iu] * stride;
+            stride *= pc.a_shape[iu];
+        }
+        o[gid] = a[off];
+    } else {
+        for (int i = int(pc.ndim) - 1; i >= 0; --i) {
+            const uint iu = uint(i);
+            const uint coord = (iu == pc.axis) ? (multi[iu] - pc.a_shape[iu]) : multi[iu];
+            off += coord * stride;
+            stride *= pc.b_shape[iu];
+        }
+        o[gid] = b[off];
+    }
+}

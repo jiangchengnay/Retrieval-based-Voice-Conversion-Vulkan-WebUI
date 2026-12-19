@@ -1,0 +1,59 @@
+// Pad along ONE axis with a constant: out = pad(src, pad_l, pad_r, axis, fill).
+// Pure gather/copy — bit-exact. One thread per output element.
+//   in_shape[ndim], out_shape[i] = in_shape[i] + (i==axis ? pad_l+pad_r : 0).
+// Output element maps to input if its axis-coord in [pad_l, pad_l+in_shape[axis]),
+// else fill.
+//
+// Push: ndim, axis, pad_l, pad_r, in_shape[4], fill_bits (9 u32) + total_out.
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BS { float src[]; };
+layout(set = 0, binding = 1) buffer BO { float dst[]; };
+
+layout(push_constant) uniform PC {
+    uint ndim;
+    uint axis;
+    uint pad_l;
+    uint pad_r;
+    uint in_shape[4];
+    uint fill_bits;
+    uint total;
+} pc;
+
+void main() {
+    const uint gid = gl_GlobalInvocationID.x;
+    if (gid >= pc.total) return;
+
+    // out_shape from in_shape with axis padded
+    uint oshape[4];
+    for (uint i = 0u; i < pc.ndim; ++i) {
+        oshape[i] = pc.in_shape[i] + (i == pc.axis ? (pc.pad_l + pc.pad_r) : 0u);
+    }
+    // decompose gid -> multi-index (out)
+    uint multi[4];
+    uint rem = gid;
+    for (int i = int(pc.ndim) - 1; i >= 0; --i) {
+        const uint iu = uint(i);
+        multi[iu] = rem % oshape[iu];
+        rem /= oshape[iu];
+    }
+    // in-bounds on axis?
+    const uint ax = multi[pc.axis];
+    const float fill = uintBitsToFloat(pc.fill_bits);
+    if (ax < pc.pad_l || ax >= pc.pad_l + pc.in_shape[pc.axis]) {
+        dst[gid] = fill;
+        return;
+    }
+    // input flat offset (row-major over in_shape), axis coord shifted by -pad_l
+    uint off = 0u;
+    uint stride = 1u;
+    for (int i = int(pc.ndim) - 1; i >= 0; --i) {
+        const uint iu = uint(i);
+        const uint coord = (iu == pc.axis) ? (multi[iu] - pc.pad_l) : multi[iu];
+        off += coord * stride;
+        stride *= pc.in_shape[iu];
+    }
+    dst[gid] = src[off];
+}

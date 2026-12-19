@@ -130,8 +130,17 @@ class DiscGraph:
 
     def run(self, x: np.ndarray, runner=None) -> tuple:
         """覆写输入 → 整链 run → 返回 ((pairs_bt, post_bt), fmap_shapes)。"""
+        import os as _os2  # noqa: PLC0415
+        import time as _tm  # noqa: PLC0415
+        _m4e = _os2.environ.get("RVC_TRAIN_M4_PROBE", "0") == "1"
+        _t0 = _tm.perf_counter() if _m4e else 0.0
         self.grunner.set_input(x, self.in_buf)
+        _t1 = _tm.perf_counter() if _m4e else 0.0
         self.grunner.run(self.gh)
+        if _m4e:
+            from runtime import m4_probe as _mp  # noqa: PLC0415
+            _mp.e_fwd_sync((_t1 - _t0) * 1000.0,
+                           (_tm.perf_counter() - _t1) * 1000.0)
         if runner is None:
             from runtime.models import vits_train as _vt  # noqa: PLC0415
             runner = _vt._chain_br()
@@ -148,8 +157,17 @@ class DiscGraph:
         """R-T4：覆写输入 → async_run（不等待，入在途队列）→ 惰性包装。
         结果在调用方统一 wait_all() 后才可下载；引擎队列顺序执行保证
         RAW 安全。返回结构同 run()。"""
+        import os as _os2  # noqa: PLC0415
+        import time as _tm  # noqa: PLC0415
+        _m4e = _os2.environ.get("RVC_TRAIN_M4_PROBE", "0") == "1"
+        _t0 = _tm.perf_counter() if _m4e else 0.0
         self.grunner.set_input(x, self.in_buf)
+        _t1 = _tm.perf_counter() if _m4e else 0.0
         self.grunner.async_run(self.gh)
+        if _m4e:
+            from runtime import m4_probe as _mp  # noqa: PLC0415
+            _mp.e_fwd_async((_t1 - _t0) * 1000.0,
+                            (_tm.perf_counter() - _t1) * 1000.0)
         if runner is None:
             from runtime.models import vits_train as _vt  # noqa: PLC0415
             runner = _vt._chain_br()
@@ -188,7 +206,12 @@ class DiscGraph:
         # 否则 P 链梯度全部丢失（D 步 conv_post 系统性差异根因）。
         from runtime.models import vits_train as _vt  # noqa: PLC0415
         _t_c2 = _tm.perf_counter()
-        _vt._commit_chain_br()
+        # 第二优先级 O1′：RVC_TRAIN_BWD_COMMIT_ASYNC=1 时 chain br 改为异步
+        # 提交（不 fence-wait）；紧随的同步 g.run 的 fence 覆盖该批次，梯度
+        # 不丢（批次已入队，不再是「未提交 op」）。默认 0 = 原行为逐位不变。
+        _bwd_commit_async = _os2.environ.get(
+            "RVC_TRAIN_BWD_COMMIT_ASYNC", "0") == "1"
+        _vt._commit_chain_br(async_=_bwd_commit_async)
         _t_c3 = _tm.perf_counter()
         g.run(self.bwd_gh)
         _t_c4 = _tm.perf_counter()
@@ -251,7 +274,9 @@ class DiscGraph:
         items.append((self.bwd_go, np.ascontiguousarray(
             np.asarray(go_np, np.float32))))
         fm = fm_list or {}
-        _skip_fm = _os2.environ.get("RVC_TRAIN_SKIP_FM_ZEROS", "0") == "1"
+        # 第二优先级 O3：FM zeros 跳过默认开启（fm_clean 追踪保证零语义等价，
+        # maxdiff=0 已验证）；显式设 0 可回退基线行为。
+        _skip_fm = _os2.environ.get("RVC_TRAIN_SKIP_FM_ZEROS", "1") == "1"
         for i, fb in self.bwd_fm.items():
             v = fm.get(i)
             if v is None:
@@ -314,7 +339,9 @@ class DecGraph:
     """
 
     __slots__ = ("kind", "grunner", "gh", "in_z", "in_cond", "in_har",
-                 "wslots", "outs", "one_third", "key")
+                 "wslots", "outs", "one_third", "key",
+                 "bwd_gh", "bwd_go", "bwd_out", "bwd_built", "bwd_zero",
+                 "bwd_zero_bufs")
 
     def __init__(self, grunner, key, gh, in_z, in_cond, in_har, wslots,
                  outs, one_third):
@@ -328,6 +355,31 @@ class DecGraph:
         self.wslots = wslots
         self.outs = outs
         self.one_third = one_third
+        # C 路线 P4：dec 反向图（懒构建，RVC_TRAIN_GRAPH_DEC_BWD=1 时启用）
+        self.bwd_gh = None
+        self.bwd_go = None
+        self.bwd_out = None
+        self.bwd_built = False
+        self.bwd_zero = []
+        self.bwd_zero_bufs = []
+
+    def ensure_bwd(self, dec, cfg, B, Tf, har_L):
+        """懒构建 dec 反向图并挂到本 DecGraph（幂等）。返回 (go_buf, out)。"""
+        if self.bwd_built:
+            return self.bwd_go, self.bwd_out
+        g = self.grunner
+        nodes, go_buf, out = g._build_dec_bwd(dec, cfg, B, Tf, har_L, self)
+        self.bwd_gh = g.build(nodes)
+        self.bwd_go = go_buf
+        self.bwd_out = out
+        self.bwd_built = True
+        self.bwd_zero = list(getattr(self, "bwd_zero_bufs", []))
+        return go_buf, out
+
+    def bwd_take(self, name, shape):
+        from runtime.vulkan_ops import BatchTensor  # noqa: PLC0415
+        from runtime.models import vits_train as _vt  # noqa: PLC0415
+        return BatchTensor(_vt._chain_br(), self.bwd_out[name], shape)
 
     def destroy(self) -> None:
         g = self.grunner
@@ -344,6 +396,12 @@ class DecGraph:
                 g.free(b)
         for b in self.one_third:
             g.free(b)
+        if self.bwd_gh is not None:
+            g.destroy(self.bwd_gh)
+            if self.bwd_go:
+                g.free(self.bwd_go)
+            for _k, b in (self.bwd_out or {}).items():
+                g.free(b)
 
 
 class EncGraph:
@@ -361,7 +419,8 @@ class EncGraph:
     ``_build_enc`` 槽命名。
     """
 
-    __slots__ = ("kind", "grunner", "key", "ghs", "slots", "wslots", "outs")
+    __slots__ = ("kind", "grunner", "key", "ghs", "slots", "wslots", "outs",
+                 "bwd_gh", "bwd_go", "bwd_out", "bwd_built", "bwd_zero")
 
     def __init__(self, grunner, key, ghs, slots, wslots, outs):
         self.kind = "enc"
@@ -371,6 +430,86 @@ class EncGraph:
         self.slots = slots
         self.wslots = wslots
         self.outs = outs
+        # C 路线 enc_p 反向图（懒构建，RVC_TRAIN_GRAPH_ENC_BWD=1 启用）
+        self.bwd_gh = None
+        self.bwd_go = None
+        self.bwd_out = None
+        self.bwd_built = False
+        self.bwd_zero = []
+
+    def ensure_bwd(self, enc, cfg, B, P, phone_dim):
+        """懒构建 enc_p 反向分段图（proj + 每层 dense）并挂到本 EncGraph。
+
+        返回 dict：
+          {"proj_gh": gh, "proj_out": {...}, "stats_g": buf,
+           "dense_ghs": [gh_i], "dense_out": [{...}], "gx_in": [buf_i]}
+        时序：proj_gh.run → 层 L-1..0 逐层 dense_ghs[i].run → host attention
+        12 步 + conv_q/k/v bwd → 下一层 gx_in set_input。
+        """
+        if self.bwd_built:
+            return self.bwd_out
+        g = self.grunner
+        hid = int(cfg.hidden)
+        n_emb = int(B * hid * P)
+        L = int(cfg.n_layers)
+        xmask_buf = self.slots["xmask"]
+        stats_g = g.alloc(int(B * 2 * hid * P))
+        # gx_chain[k] = 层 (L-1-k) 输入的梯度（k=0..L）
+        # gx_chain[0] = proj 输出；gx_chain[L] = 最终 emb 输入梯度
+        gx_chain = [g.alloc(n_emb) for _ in range(L + 1)]
+        proj_nodes, proj_out = g._build_enc_proj_bwd(
+            enc, cfg, B, P, self, stats_g, xmask_buf, gx_chain[0])
+        proj_gh = g.build(proj_nodes)
+        dense_a_ghs = []
+        dense_a_out = []
+        dense_b_ghs = []
+        dense_b_out = []
+        qkv_ghs = []
+        qkv_out = []
+        gy1_bufs = []
+        for i_idx, i in enumerate(reversed(range(L))):
+            # a 段：ln2 + conv_2 → gx_y1r，同时产出 gy1 槽（host 填掩码）
+            dan, dao = g._build_enc_dense_bwd(
+                enc, cfg, B, P, i, self, gx_chain[i_idx])
+            dense_a_ghs.append(g.build(dan))
+            dense_a_out.append(dao)
+            gy1_bufs.append(dao[f"l{i}.gx_y1"])
+            # b 段：conv_1 + add + ln1 + conv_o → gx_out / gx_attn_in
+            dbn, dbo = g._build_enc_dense_bwd_b(
+                enc, cfg, B, P, i, self, dao[f"l{i}.gx_y1"],
+                dao[f"l{i}.g_ln2_hp"])
+            dense_b_ghs.append(g.build(dbn))
+            dense_b_out.append(dbo)
+            # qkv 图：go 槽由接线层填（attention 12 步结果）
+            qn, qo = g._build_enc_qkv_bwd(
+                enc, cfg, B, P, i, self, dbo[f"l{i}.gx_out"],
+                gx_chain[i_idx + 1])
+            qkv_ghs.append(g.build(qn))
+            qkv_out.append(qo)
+        self.bwd_gh = proj_gh
+        self.bwd_out = {
+            "proj_gh": proj_gh,
+            "proj_out": proj_out,
+            "stats_g": stats_g,
+            "dense_a_ghs": dense_a_ghs,
+            "dense_a_out": dense_a_out,
+            "dense_b_ghs": dense_b_ghs,
+            "dense_b_out": dense_b_out,
+            "qkv_ghs": qkv_ghs,
+            "qkv_out": qkv_out,
+            "gx_chain": gx_chain,
+            "gy1_bufs": gy1_bufs,
+        }
+        self.bwd_built = True
+        self.bwd_zero = []
+        return self.bwd_out
+
+    def bwd_take(self, name, shape, runner=None):
+        from runtime.vulkan_ops import BatchTensor  # noqa: PLC0415
+        if runner is None:
+            from runtime.models import vits_train as _vt  # noqa: PLC0415
+            runner = _vt._chain_br()
+        return BatchTensor(runner, self.bwd_out[name], shape)
 
     def destroy(self) -> None:
         g = self.grunner
@@ -389,6 +528,32 @@ class EncGraph:
             if b not in seen:
                 seen.add(b)
                 g.free(b)
+        if self.bwd_gh is not None:
+            g.destroy(self.bwd_gh)
+            if isinstance(self.bwd_out, dict):
+                po = self.bwd_out.get("proj_out") or {}
+                for _k, b in po.items():
+                    g.free(b)
+                g.free(self.bwd_out["stats_g"])
+                for gh in self.bwd_out.get("dense_ghs") or []:
+                    g.destroy(gh)
+                for do in self.bwd_out.get("dense_a_out") or []:
+                    for _k, b in do.items():
+                        g.free(b)
+                for gh in self.bwd_out.get("dense_b_ghs") or []:
+                    g.destroy(gh)
+                for do in self.bwd_out.get("dense_b_out") or []:
+                    for _k, b in do.items():
+                        g.free(b)
+                for gh in self.bwd_out.get("dense_a_ghs") or []:
+                    g.destroy(gh)
+                for gh in self.bwd_out.get("qkv_ghs") or []:
+                    g.destroy(gh)
+                for qo in self.bwd_out.get("qkv_out") or []:
+                    for _k, b in qo.items():
+                        g.free(b)
+                for b in self.bwd_out.get("gx_chain") or []:
+                    g.free(b)
 
 
 class GraphRunner:
@@ -454,7 +619,14 @@ class GraphRunner:
         g = getattr(self, "_last_async", None)
         if g is None or g.value <= 0:
             return
+        import os as _os2  # noqa: PLC0415
+        import time as _tm  # noqa: PLC0415
+        _m4e = _os2.environ.get("RVC_TRAIN_M4_PROBE", "0") == "1"
+        _t0 = _tm.perf_counter() if _m4e else 0.0
         rc = self.dll.rvc_graph_wait(g.value)
+        if _m4e:
+            from runtime import m4_probe as _mp  # noqa: PLC0415
+            _mp.e_wait_all((_tm.perf_counter() - _t0) * 1000.0)
         if rc != 0:
             raise RuntimeError(f"graph_wait: rc={rc} err={_vulkan.last_error()}")
 
@@ -902,28 +1074,36 @@ class GraphRunner:
             self._enc_cache[key] = eg
         return eg
 
+    def enc_bwd_graph(self, key, build_fn):
+        """C 路线 路B：enc_p 反向分段图集缓存（key=("encbwd", B, P)）。
+
+        复用 _enc_cache（key 前缀隔离），release_all 统一释放。语义同
+        enc_graph/encq_graph。_build_enc 已改为每层独立槽（C 路线决策 a），
+        反向图可按 l{i}.* 读回逐层激活。
+        """
+        eg = self._enc_cache.get(key)
+        if eg is None:
+            eg = build_fn()
+            eg.key = key
+            self._enc_cache[key] = eg
+        return eg
+
     # -- enc 前向分段图集（T3-d）-----------------------------------------
     def _build_enc(self, enc, cfg, B, P, phone_dim):
-        """构建 TextEncoderTrain 前向分段图集。enc: TextEncoderTrain（只读
-        权重形状）。节点严格拓扑序（与 forward_br 值依赖一致）；权重/输入
-        固定槽每步 set_input 覆写。分段（段间 Python 衔接，见 forward_graph）：
-          G_emb: matmul(phone2d×emb_w) + bias_add + add(pitch) + mul(√hid)
-                 + leaky(0.1) → x0 [B,P,hid]           （5 节点）
-          层 i G1: conv_q/k/v（3 节点）→ q/k/v [B,hid,P]
-          层 i G2: 12×matmul（每 bh：scores=qs×khT、rel=qs×used_kT）
-          层 i G3: 每 bh add(rel_abs)+mul(mask)+add(neg)+softmax → p_attn
-          层 i G4: 每 bh matmul(p_attn×vh)+matmul(rel_w×used_v)+add → out
-          层 i G5a: conv_o + copy(x1=x)+add(x1+=attn_o)
-          层 i G5b: layer_norm1（in_xt→xln）
-          层 i G5c: conv_1(pad1)+relu+conv_2(pad1)+copy(x3)+add(x3+=y2)
-          层 i G5d: layer_norm2（in_xt2→xln2）
-          G_proj: mul_inplace(x×xmask)+conv(proj) → stats [B,2hid,P]
-        常量/只读共享槽：khT [kc,P]、used_kT [kc,M]、used_v [M,kc]、mask/
-        neg [P,P]（每步由 attn_mask 覆写）；per-bh 槽 khT.{i}.{b}
-        [kc,P]、qs/rel_abs/vh/rel_w 每步覆写；sqrt_full build 预填 √hid。
+        """Build TextEncoderTrain forward "one-graph-per-layer" set (C route).
+
+        ghs: {"emb", "l0".."l{n-1}", "proj"} = 8 independent graphs. Between
+        layers only x (GPU buffer) is passed: emb output slot == l0.x,
+        l{i} output slot == l{i+1}.x, l5 output == x_proj_in. Download points
+        drop from 38 segments to 8.
+
+        In-graph ops: op1 matmul, op2 conv1d, op3/50 add, op4/51 mul, op6 leaky,
+        op7 copy, op8 softmax, op9 layer_norm, op11 bias_add, op14 relu, op19/49
+        transpose/permute, op52 pad, op53 slice, op55 batched trans_b matmul.
+        Slot naming keeps _build_enc_bwd compatibility (l{i}.* / x_proj).
         """
-        LRELU01 = 0x3DCCCCCD          # leaky slope 0.1
-        EPS_BITS = 0x3727C5AC         # layer_norm eps=1e-5（f32 bits）
+        LRELU01 = 0x3DCCCCCD  # leaky slope 0.1
+        EPS_BITS = 0x3727C5AC  # layer_norm eps=1e-5 (f32 bits)
         nodes = {}
         ghs = {}
         wslots = {}
@@ -944,7 +1124,7 @@ class GraphRunner:
             outs[name] = (bid, tuple(shape))
 
         hid = int(cfg.hidden)
-        kc = int(cfg.k_channels)      # enc 头维度 = k_channels（emb_kc 不存在）
+        kc = int(cfg.k_channels)
         heads = int(cfg.n_heads)
         n_layers = int(cfg.n_layers)
         filt = int(cfg.filter)
@@ -952,201 +1132,781 @@ class GraphRunner:
         n_emb = int(B * P * hid)
         n_ph = int(B * P * phone_dim)
         np_ = int(P * P)
-        nkv = int(P * kc)
-        nrel = int(P * M)
         nattn = int(B * hid * P)
+        nbh = B * heads
 
-        # -- 输入/常量/中间槽（段间 Python 衔接点）--
+        # ---- input / constant slots ----
         ph_buf = alloc_s(n_ph, "phone")
         pe_buf = alloc_s(n_emb, "pe")
-        xmask_buf = alloc_s(n_emb, "xmask")        # xmask_full [B,hid,P] 每步覆写
-        sqrt_buf = alloc_s(n_emb, "sqrt_full")     # √hid 常量，build 预填一次
-        self.set_input(np.full(n_emb, np.sqrt(np.float32(hid)), np.float32),
-                       sqrt_buf)
-        x_buf = alloc_s(n_emb, "x")                # 层输入/收尾输入 [B,hid,P]
-        lin_buf = alloc_s(n_emb, "lin")            # emb linear+bias+add+mul+leaky 覆写
-        attn_in_buf = alloc_s(nattn, "attn_in")
-        attn_o_buf = alloc_s(nattn, "attn_o")
-        x1_buf = alloc_s(nattn, "x1")
-        in_xt_buf = alloc_s(n_emb, "in_xt")
-        xln_buf = alloc_s(n_emb, "xln")
-        in_x2_buf = alloc_s(n_emb, "in_x2")
-        y1_buf = alloc_s(int(B * P * filt), "y1")
-        y2_buf = alloc_s(n_emb, "y2")
-        x3_buf = alloc_s(n_emb, "x3")
-        in_xt2_buf = alloc_s(n_emb, "in_xt2")
-        xln2_buf = alloc_s(n_emb, "xln2")
+        xmask_buf = alloc_s(P, "xmask")           # [1,1,P]
+        sqrt_buf = alloc_s(n_emb, "sqrt_full")  # sqrt(hid), pre-filled
+        self.set_input(np.full(n_emb, np.sqrt(np.float32(hid)), np.float32), sqrt_buf)
+        inv_sqrt_buf = alloc_s(1, "inv_sqrt_kc")  # 1/sqrt(kc) scalar
+        self.set_input(np.asarray([np.float32(1.0 / np.sqrt(kc))], np.float32), inv_sqrt_buf)
+        lin_buf = alloc_s(n_emb, "lin")
+        mask_buf = alloc_s(np_, "mask")           # [P,P]
+        neg_buf = alloc_s(np_, "neg")             # [P,P]
+        # 注：used_k/used_vT 为 per-layer（每层相对位置编码不同）；原单槽
+        # 被 _forward_graph 逐层覆写后所有层图读到最后一层值（bug）。
         stats_buf = alloc_s(int(B * 2 * hid * P), "stats")
-        used_kT_buf = alloc_s(int(kc * M), "used_kT")
-        used_v_buf = alloc_s(int(M * kc), "used_v")
-        mask_buf = alloc_s(np_, "mask")            # attn_mask[0,0] 每步覆写
-        neg_buf = alloc_s(np_, "neg")              # (1-mask)*-1e4 每步覆写
-        qkv = {}
-        qs = {}
-        scores = {}
-        rel = {}
-        rel_abs = {}
-        p_attn = {}
-        vh = {}
-        rel_w = {}
-        o1 = {}
-        o2 = {}
-        khT = {}                                   # per-bh（每 bh 的 k^T 不同）
-        nbh = B * heads
-        for i in range(n_layers):
-            qkv[i] = [alloc_s(nattn, f"q{i}"),
-                      alloc_s(nattn, f"k{i}"),
-                      alloc_s(nattn, f"v{i}")]
-            for b in range(nbh):
-                qs[f"{i}.{b}"] = alloc_s(nkv, f"qs.{i}.{b}")
-                scores[f"{i}.{b}"] = alloc_s(np_, f"scores.{i}.{b}")
-                rel[f"{i}.{b}"] = alloc_s(nrel, f"rel.{i}.{b}")
-                rel_abs[f"{i}.{b}"] = alloc_s(np_, f"rel_abs.{i}.{b}")
-                p_attn[f"{i}.{b}"] = alloc_s(np_, f"p_attn.{i}.{b}")
-                vh[f"{i}.{b}"] = alloc_s(nkv, f"vh.{i}.{b}")
-                rel_w[f"{i}.{b}"] = alloc_s(nrel, f"rel_w.{i}.{b}")
-                o1[f"{i}.{b}"] = alloc_s(nkv, f"o1.{i}.{b}")
-                o2[f"{i}.{b}"] = alloc_s(nkv, f"o2.{i}.{b}")
-                khT[f"{i}.{b}"] = alloc_s(nkv, f"khT.{i}.{b}")
+        stats_m_buf = alloc_s(int(B * 2 * hid * P), "stats_m")
+        m_buf = alloc_s(n_emb, "m")
+        logs_buf = alloc_s(n_emb, "logs")
+        x_proj_buf = alloc_s(n_emb, "x_proj")     # x_m2 = x_proj_in * xmask
 
-        # -- 权重固定槽（元素数=数组大小；内容每步覆写）--
+        # ---- weight slots ----
         alloc_w(int(phone_dim * hid), "emb_w")
         alloc_w(hid, "emb_b")
+        alloc_w(int(2 * hid * hid), "proj_w")
+        alloc_w(2 * hid, "proj_b")
         for i in range(n_layers):
             alloc_w(int(hid * hid), f"l{i}.q_w"); alloc_w(hid, f"l{i}.q_b")
             alloc_w(int(hid * hid), f"l{i}.k_w"); alloc_w(hid, f"l{i}.k_b")
             alloc_w(int(hid * hid), f"l{i}.v_w"); alloc_w(hid, f"l{i}.v_b")
             alloc_w(int(hid * hid), f"l{i}.o_w"); alloc_w(hid, f"l{i}.o_b")
-            # ffn conv 权重 [O, Ci, K=3]：槽容量需含 kernel 宽度（K=3）
             alloc_w(int(hid * filt * 3), f"l{i}.c1_w"); alloc_w(filt, f"l{i}.c1_b")
             alloc_w(int(filt * hid * 3), f"l{i}.c2_w"); alloc_w(hid, f"l{i}.c2_b")
             alloc_w(hid, f"l{i}.n1_g"); alloc_w(hid, f"l{i}.n1_b")
             alloc_w(hid, f"l{i}.n2_g"); alloc_w(hid, f"l{i}.n2_b")
-        alloc_w(int(2 * hid * hid), "proj_w")
-        alloc_w(2 * hid, "proj_b")
 
-        # -- G_emb：linear(phone2d×emb_w)+bias+add(pe)+mul(√hid)+leaky --
+        # ---- G_emb: linear + bias + add(pitch) + mul(sqrt hid) + leaky + permute + mul(xmask) ----
+        # 脏读修复（enc_p 反向）：每步独立 buffer（原就地覆写导致 tape bp 读
+        # 到覆写后的值 + out id 链坍缩）。数值不变，仅多一次 copy（op7）。
+        lin1_buf = alloc_s(n_emb, "lin1")        # op1 linear out
+        lin2_buf = alloc_s(n_emb, "lin2")        # op11 bias out
+        lin3_buf = alloc_s(n_emb, "lin3")        # op3 add pe out（copy+inplace）
+        lin4_buf = alloc_s(n_emb, "lin4")        # op4 mul sqrt out（copy+inplace）
+        lin5_buf = alloc_s(n_emb, "lin5")        # op6 leaky out（copy+inplace）
+        x0_perm_buf = alloc_s(n_emb, "x0_perm")   # [B,hid,P]
+        x0_buf = alloc_s(n_emb, "l0.x")          # emb out == l0 input
         gemb = [
-            (1, ph_buf, wslots["emb_w"], lin_buf, 0,
+            (1, ph_buf, wslots["emb_w"], lin1_buf, 0,
              (B * P, phone_dim, hid) + (0,) * 8),
-            (11, lin_buf, wslots["emb_b"], lin_buf, 0,
+            (11, lin1_buf, wslots["emb_b"], lin2_buf, 0,
              (n_emb, hid) + (0,) * 9),
-            (3, lin_buf, pe_buf, lin_buf, 0, (n_emb,) + (0,) * 10),
-            (4, lin_buf, sqrt_buf, lin_buf, 0, (n_emb,) + (0,) * 10),
-            (6, lin_buf, 0, 0, 0, (n_emb, LRELU01) + (0,) * 9),
+            # op3 add_inplace 就地写 a：先 copy lin2→lin3，再 lin3 += pe
+            (7, lin3_buf, lin2_buf, 0, 0, (n_emb,) + (0,) * 10),
+            (3, lin3_buf, pe_buf, 0, 0, (n_emb,) + (0,) * 10),
+            # op4 mul_inplace 就地写 a：copy lin3→lin4，再 lin4 *= sqrt
+            (7, lin4_buf, lin3_buf, 0, 0, (n_emb,) + (0,) * 10),
+            (4, lin4_buf, sqrt_buf, 0, 0, (n_emb,) + (0,) * 10),
+            # op6 leaky 就地写 a：copy lin4→lin5，再 lin5 = leaky(lin5)
+            (7, lin5_buf, lin4_buf, 0, 0, (n_emb,) + (0,) * 10),
+            (6, lin5_buf, 0, 0, 0, (n_emb, LRELU01) + (0,) * 9),
+            # [B,P,hid] -> permute(0,2,1) -> [B,hid,P]
+            (49, lin5_buf, 0, 0, 0,
+             (3, B, P, hid, 0, 0, 2, 1, 0, x0_perm_buf, 0)),
+            # x0 = x0_perm * xmask[1,1,P] (op51 broadcast mul)
+            (51, x0_perm_buf, xmask_buf, 0, 0,
+             (3, B, hid, P, 1, 1, 1, P, 0, x0_buf, 0)),
         ]
-        out_entry("lin", lin_buf, (B * P, hid))      # matmul+bias 后
-        out_entry("lin_a", lin_buf, (B * P, hid))    # +pitch 后
-        out_entry("lin_mc", lin_buf, (B * P, hid))   # ×√hid 后
-        out_entry("x0", lin_buf, (B * P, hid))       # leaky 后（emb 输出，逐元素于 [B*P,hid]）
+        out_entry("lin", lin1_buf, (B * P, hid))
+        out_entry("lin_a", lin3_buf, (B * P, hid))
+        out_entry("lin_mc", lin4_buf, (B * P, hid))
+        out_entry("x0", lin5_buf, (B * P, hid))
+        out_entry("x0_perm", x0_perm_buf, (B, hid, P))
+        out_entry("x0_m", x0_buf, (B, hid, P))
         ghs["emb"] = self.build(gemb)
 
-        # -- 层图 --
+        # ---- one graph per layer ----
+        prev_out = x0_buf
         for i in range(n_layers):
-            qb, kb_, vb = qkv[i]
-            g1 = [
+            x_buf = prev_out
+            slots[f"l{i}.x"] = x_buf
+            x_out_buf = alloc_s(n_emb, f"l{i}.x_out")
+            used_k_buf = alloc_s(int(nbh * M * kc), f"l{i}.used_k")
+            used_vT_buf = alloc_s(int(nbh * kc * M), f"l{i}.used_vT")
+            q_buf = alloc_s(nattn, f"l{i}.q")
+            k_buf = alloc_s(nattn, f"l{i}.k")
+            v_buf = alloc_s(nattn, f"l{i}.v")
+            q_perm_buf = alloc_s(nattn, f"l{i}.q_perm")
+            k_perm_buf = alloc_s(nattn, f"l{i}.k_perm")
+            v_perm_buf = alloc_s(nattn, f"l{i}.v_perm")
+            qs_buf = alloc_s(nattn, f"l{i}.qs")
+            scores_buf = alloc_s(int(nbh * P * P), f"l{i}.scores")
+            rel_buf = alloc_s(int(nbh * P * M), f"l{i}.rel")
+            rel_pad1_buf = alloc_s(int(nbh * P * 2 * P), f"l{i}.rel_pad1")
+            rel_pad2_buf = alloc_s(int(nbh * (2 * P * P + P - 1)), f"l{i}.rel_pad2")
+            rel_sl1_buf = alloc_s(int(nbh * P * (2 * P - 1)), f"l{i}.rel_sl1")
+            rel_abs_buf = alloc_s(int(nbh * P * P), f"l{i}.rel_abs")
+            s_a_buf = alloc_s(int(nbh * P * P), f"l{i}.s_a")
+            s_m_buf = alloc_s(int(nbh * P * P), f"l{i}.s_m")
+            s_n_buf = alloc_s(int(nbh * P * P), f"l{i}.s_n")
+            p_attn_buf = alloc_s(int(nbh * P * P), f"l{i}.p_attn")
+            o1_buf = alloc_s(nattn, f"l{i}.o1")
+            rw_pad1_buf = alloc_s(int(nbh * P * (2 * P - 1)), f"l{i}.rw_pad1")
+            rw_pad2_buf = alloc_s(int(nbh * 2 * P * P), f"l{i}.rw_pad2")
+            rel_w_buf = alloc_s(int(nbh * P * M), f"l{i}.rel_w")
+            o2_buf = alloc_s(nattn, f"l{i}.o2")
+            attn_out_buf = alloc_s(nattn, f"l{i}.attn_out")
+            attn_in_buf = alloc_s(nattn, f"l{i}.attn_in")
+            attn_o_buf = alloc_s(nattn, f"l{i}.attn_o")
+            x1_buf = alloc_s(nattn, f"l{i}.x1")
+            in_xt_buf = alloc_s(n_emb, f"l{i}.in_xt")
+            xln_buf = alloc_s(n_emb, f"l{i}.xln")
+            in_x2_buf = alloc_s(n_emb, f"l{i}.in_x2")
+            y1_buf = alloc_s(int(B * P * filt), f"l{i}.y1")
+            y2_buf = alloc_s(n_emb, f"l{i}.y2")
+            x3_buf = alloc_s(n_emb, f"l{i}.x3")
+            in_xt2_buf = alloc_s(n_emb, f"l{i}.in_xt2")
+            xln2_buf = alloc_s(n_emb, f"l{i}.xln2")
+
+            gl = [
+                # conv_q/k/v
                 (2, x_buf, wslots[f"l{i}.q_w"], wslots[f"l{i}.q_b"], 0,
-                 (B, hid, P, hid, 1, 1, 0, 0, 1, qb, 0)),
+                 (B, hid, P, hid, 1, 1, 0, 0, 1, q_buf, 0)),
                 (2, x_buf, wslots[f"l{i}.k_w"], wslots[f"l{i}.k_b"], 0,
-                 (B, hid, P, hid, 1, 1, 0, 0, 1, kb_, 0)),
+                 (B, hid, P, hid, 1, 1, 0, 0, 1, k_buf, 0)),
                 (2, x_buf, wslots[f"l{i}.v_w"], wslots[f"l{i}.v_b"], 0,
-                 (B, hid, P, hid, 1, 1, 0, 0, 1, vb, 0)),
-            ]
-            out_entry(f"l{i}.q", qb, (B, hid, P))
-            out_entry(f"l{i}.k", kb_, (B, hid, P))
-            out_entry(f"l{i}.v", vb, (B, hid, P))
-            ghs[f"l{i}.g1"] = self.build(g1)
-
-            g2 = []
-            for b in range(nbh):
-                g2.append((1, qs[f"{i}.{b}"], khT[f"{i}.{b}"],
-                           scores[f"{i}.{b}"], 0, (P, kc, P) + (0,) * 8))
-                g2.append((1, qs[f"{i}.{b}"], used_kT_buf,
-                           rel[f"{i}.{b}"], 0, (P, kc, M) + (0,) * 8))
-                out_entry(f"l{i}.scores.{b}", scores[f"{i}.{b}"], (P, P))
-                out_entry(f"l{i}.rel.{b}", rel[f"{i}.{b}"], (P, M))
-            ghs[f"l{i}.g2"] = self.build(g2)
-
-            g3 = []
-            for b in range(nbh):
-                sc = scores[f"{i}.{b}"]
-                pa = p_attn[f"{i}.{b}"]
-                g3.append((3, sc, rel_abs[f"{i}.{b}"], sc, 0,
-                           (np_,) + (0,) * 10))
-                g3.append((4, sc, mask_buf, sc, 0, (np_,) + (0,) * 10))
-                g3.append((3, sc, neg_buf, sc, 0, (np_,) + (0,) * 10))
-                g3.append((8, sc, 0, pa, 0, (P, P) + (0,) * 9))
-                out_entry(f"l{i}.s_a.{b}", sc, (P, P))
-                out_entry(f"l{i}.s_m.{b}", sc, (P, P))
-                out_entry(f"l{i}.s_n.{b}", sc, (P, P))
-                out_entry(f"l{i}.p_attn.{b}", pa, (P, P))
-            ghs[f"l{i}.g3"] = self.build(g3)
-
-            g4 = []
-            for b in range(nbh):
-                o1_id = o1[f"{i}.{b}"]
-                g4.append((1, p_attn[f"{i}.{b}"], vh[f"{i}.{b}"], o1_id, 0,
-                           (P, P, kc) + (0,) * 8))
-                g4.append((1, rel_w[f"{i}.{b}"], used_v_buf, o2[f"{i}.{b}"],
-                           0, (P, M, kc) + (0,) * 8))
-                g4.append((3, o1_id, o2[f"{i}.{b}"], o1_id, 0,
-                           (nkv,) + (0,) * 10))
-                out_entry(f"l{i}.o1.{b}", o1_id, (P, kc))
-                out_entry(f"l{i}.o2.{b}", o2[f"{i}.{b}"], (P, kc))
-                out_entry(f"l{i}.out.{b}", o1_id, (P, kc))
-            ghs[f"l{i}.g4"] = self.build(g4)
-
-            g5a = [
+                 (B, hid, P, hid, 1, 1, 0, 0, 1, v_buf, 0)),
+                # split heads: [B,hid,P] (view [B,H,kc,P]) -> [B,H,P,kc]
+                (49, q_buf, 0, 0, 0,
+                 (4, B, heads, kc, P, 0, 1, 3, 2, q_perm_buf, 0)),
+                (49, k_buf, 0, 0, 0,
+                 (4, B, heads, kc, P, 0, 1, 3, 2, k_perm_buf, 0)),
+                (49, v_buf, 0, 0, 0,
+                 (4, B, heads, kc, P, 0, 1, 3, 2, v_perm_buf, 0)),
+                # qs = q_perm * (1/sqrt(kc))  (op51 broadcast scalar)
+                (51, q_perm_buf, inv_sqrt_buf, 0, 0,
+                 (4, B, heads, P, kc, 1, 1, 1, 1, qs_buf, 0)),
+                # scores = qs @ k^T  (op55 batched tb)
+                (55, qs_buf, k_perm_buf, 0, 0,
+                 (nbh, P, kc, P, 0, 0, 0, 0, 0, scores_buf, 0)),
+                # rel = qs @ used_k^T  (B=used_k [bh,M,kc])
+                (55, qs_buf, used_k_buf, 0, 0,
+                 (nbh, P, kc, M, 0, 0, 0, 0, 0, rel_buf, 0)),
+                # rel_abs = _rel_to_abs(rel): pad/slice chain
+                (52, rel_buf, 0, 0, 0,
+                 (4, 3, 0, 1, B, heads, P, M, 0, rel_pad1_buf, 0)),
+                (52, rel_pad1_buf, 0, 0, 0,
+                 (3, 2, 0, P - 1, B, heads, 2 * P * P, 0, 0, rel_pad2_buf, 0)),
+                (53, rel_pad2_buf, 0, 0, 0,
+                 (4, 2, 0, B, heads, P + 1, 2 * P - 1, P, 0, rel_sl1_buf, 0)),
+                (53, rel_sl1_buf, 0, 0, 0,
+                 (4, 3, P - 1, B, heads, P, 2 * P - 1, P, 0, rel_abs_buf, 0)),
+                # s_a = scores + rel_abs（独立 buffer，防 scores 被覆写）
+                (7, s_a_buf, scores_buf, 0, 0, (int(nbh * P * P),) + (0,) * 10),
+                (3, s_a_buf, rel_abs_buf, 0, 0, (int(nbh * P * P),) + (0,) * 10),
+                (51, s_a_buf, mask_buf, 0, 0,
+                 (4, B, heads, P, P, 1, 1, P, P, s_m_buf, 0)),
+                (50, s_m_buf, neg_buf, 0, 0,
+                 (4, B, heads, P, P, 1, 1, P, P, s_n_buf, 0)),
+                (8, s_n_buf, 0, p_attn_buf, 0,
+                 (B * heads * P, P) + (0,) * 9),
+                # o1 = p_attn @ vh  (op55: A=p_attn, B=v [bh,kc,P])
+                (55, p_attn_buf, v_buf, 0, 0,
+                 (nbh, P, P, kc, 0, 0, 0, 0, 0, o1_buf, 0)),
+                # rel_w = _abs_to_rel(p_attn)
+                (52, p_attn_buf, 0, 0, 0,
+                 (4, 3, 0, P - 1, B, heads, P, P, 0, rw_pad1_buf, 0)),
+                (52, rw_pad1_buf, 0, 0, 0,
+                 (3, 2, P, 0, B, heads, P * (2 * P - 1), 0, 0, rw_pad2_buf, 0)),
+                (53, rw_pad2_buf, 0, 0, 0,
+                 (4, 3, 1, B, heads, P, 2 * P, M, 0, rel_w_buf, 0)),
+                # o2 = rel_w @ used_v  (op55: A=rel_w, B=used_vT [bh,kc,M])
+                (55, rel_w_buf, used_vT_buf, 0, 0,
+                 (nbh, P, M, kc, 0, 0, 0, 0, 0, o2_buf, 0)),
+                # attn_out = o1 + o2（独立 buffer，防 o1 被覆写）
+                (7, attn_out_buf, o1_buf, 0, 0, (nattn,) + (0,) * 10),
+                (3, attn_out_buf, o2_buf, 0, 0, (nattn,) + (0,) * 10),
+                # attn_in = permute(attn_out, [B,H,P,kc]->[B,H,kc,P]) (view [B,hid,P])
+                (49, attn_out_buf, 0, 0, 0,
+                 (4, B, heads, P, kc, 0, 1, 3, 2, attn_in_buf, 0)),
+                # conv_o
                 (2, attn_in_buf, wslots[f"l{i}.o_w"], wslots[f"l{i}.o_b"], 0,
                  (B, hid, P, hid, 1, 1, 0, 0, 1, attn_o_buf, 0)),
+                # x1 = x + attn_o
                 (7, x1_buf, x_buf, 0, 0, (nattn,) + (0,) * 10),
                 (3, x1_buf, attn_o_buf, x1_buf, 0, (nattn,) + (0,) * 10),
-            ]
-            out_entry(f"l{i}.attn_o", attn_o_buf, (B, hid, P))
-            out_entry(f"l{i}.x1", x1_buf, (B, hid, P))
-            ghs[f"l{i}.g5a"] = self.build(g5a)
-
-            g5b = [
+                # ln1: x1t = permute(x1); layer_norm; xln_t = permute(xln)
+                (49, x1_buf, 0, 0, 0,
+                 (3, B, hid, P, 0, 0, 2, 1, 0, in_xt_buf, 0)),
                 (9, in_xt_buf, wslots[f"l{i}.n1_g"], wslots[f"l{i}.n1_b"], 0,
                  (B * P, hid, EPS_BITS, 0, 0, 0, 0, 0, 0, xln_buf, 0)),
-            ]
-            out_entry(f"l{i}.xln", xln_buf, (B, P, hid))
-            ghs[f"l{i}.g5b"] = self.build(g5b)
-
-            g5c = [
-                # conv1d p: (B, c_in, l, c_out, k, stride, pad_l, pad_r, dil, out@p9)
+                (49, xln_buf, 0, 0, 0,
+                 (3, B, P, hid, 0, 0, 2, 1, 0, in_x2_buf, 0)),
+                # FFN: conv_1(pad1) + relu + conv_2(pad1)
                 (2, in_x2_buf, wslots[f"l{i}.c1_w"], wslots[f"l{i}.c1_b"], 0,
                  (B, hid, P, filt, 3, 1, 1, 1, 1, y1_buf, 0)),
                 (14, y1_buf, 0, 0, 0, (int(B * P * filt),) + (0,) * 10),
                 (2, y1_buf, wslots[f"l{i}.c2_w"], wslots[f"l{i}.c2_b"], 0,
                  (B, filt, P, hid, 3, 1, 1, 1, 1, y2_buf, 0)),
+                # x3 = xln_t + y2
                 (7, x3_buf, in_x2_buf, 0, 0, (n_emb,) + (0,) * 10),
                 (3, x3_buf, y2_buf, x3_buf, 0, (n_emb,) + (0,) * 10),
+                # ln2
+                (49, x3_buf, 0, 0, 0,
+                 (3, B, hid, P, 0, 0, 2, 1, 0, in_xt2_buf, 0)),
+                (9, in_xt2_buf, wslots[f"l{i}.n2_g"], wslots[f"l{i}.n2_b"], 0,
+                 (B * P, hid, EPS_BITS, 0, 0, 0, 0, 0, 0, xln2_buf, 0)),
+                # x_out = permute(xln2, [B,P,hid]->[B,hid,P])
+                (49, xln2_buf, 0, 0, 0,
+                 (3, B, P, hid, 0, 0, 2, 1, 0, x_out_buf, 0)),
             ]
+            # out entries (forward + bwd compatibility)
+            out_entry(f"l{i}.q", q_buf, (B, hid, P))
+            out_entry(f"l{i}.k", k_buf, (B, hid, P))
+            out_entry(f"l{i}.v", v_buf, (B, hid, P))
+            out_entry(f"l{i}.q_perm", q_perm_buf, (B, heads, P, kc))
+            out_entry(f"l{i}.k_perm", k_perm_buf, (B, heads, P, kc))
+            out_entry(f"l{i}.v_perm", v_perm_buf, (B, heads, P, kc))
+            out_entry(f"l{i}.qs", qs_buf, (B, heads, P, kc))
+            out_entry(f"l{i}.scores", scores_buf, (B, heads, P, P))
+            out_entry(f"l{i}.rel", rel_buf, (B, heads, P, M))
+            out_entry(f"l{i}.rel_pad1", rel_pad1_buf, (B, heads, P, 2 * P))
+            out_entry(f"l{i}.rel_pad2", rel_pad2_buf, (B, heads, 2 * P * P + P - 1))
+            out_entry(f"l{i}.rel_sl1", rel_sl1_buf, (B, heads, P, 2 * P - 1))
+            out_entry(f"l{i}.rel_abs", rel_abs_buf, (B, heads, P, P))
+            out_entry(f"l{i}.s_a", s_a_buf, (B, heads, P, P))
+            out_entry(f"l{i}.s_m", s_m_buf, (B, heads, P, P))
+            out_entry(f"l{i}.s_n", s_n_buf, (B, heads, P, P))
+            out_entry(f"l{i}.p_attn", p_attn_buf, (B, heads, P, P))
+            out_entry(f"l{i}.o1", o1_buf, (B, heads, P, kc))
+            out_entry(f"l{i}.rw_pad1", rw_pad1_buf, (B, heads, P, 2 * P - 1))
+            out_entry(f"l{i}.rw_pad2", rw_pad2_buf, (B, heads, 2 * P * P))
+            out_entry(f"l{i}.rel_w", rel_w_buf, (B, heads, P, M))
+            out_entry(f"l{i}.o2", o2_buf, (B, heads, P, kc))
+            out_entry(f"l{i}.attn_out", attn_out_buf, (B, heads, P, kc))
+            out_entry(f"l{i}.attn_in", attn_in_buf, (B, hid, P))
+            out_entry(f"l{i}.attn_o", attn_o_buf, (B, hid, P))
+            out_entry(f"l{i}.x1", x1_buf, (B, hid, P))
+            out_entry(f"l{i}.in_xt", in_xt_buf, (B, P, hid))
+            out_entry(f"l{i}.xln", xln_buf, (B, P, hid))
+            out_entry(f"l{i}.in_x2", in_x2_buf, (B, hid, P))
             out_entry(f"l{i}.y1", y1_buf, (B, filt, P))
             out_entry(f"l{i}.y1r", y1_buf, (B, filt, P))
             out_entry(f"l{i}.y2", y2_buf, (B, hid, P))
             out_entry(f"l{i}.x3", x3_buf, (B, hid, P))
-            ghs[f"l{i}.g5c"] = self.build(g5c)
-
-            g5d = [
-                (9, in_xt2_buf, wslots[f"l{i}.n2_g"], wslots[f"l{i}.n2_b"], 0,
-                 (B * P, hid, EPS_BITS, 0, 0, 0, 0, 0, 0, xln2_buf, 0)),
-            ]
+            out_entry(f"l{i}.in_xt2", in_xt2_buf, (B, P, hid))
             out_entry(f"l{i}.xln2", xln2_buf, (B, P, hid))
-            ghs[f"l{i}.g5d"] = self.build(g5d)
+            out_entry(f"l{i}.x_out", x_out_buf, (B, hid, P))
+            ghs[f"l{i}"] = self.build(gl)
+            prev_out = x_out_buf
 
-        # -- G_proj：二次 mask（mul_inplace）+ conv(proj) → stats --
+        # ---- G_proj: x_proj_in(=l5 out) * xmask -> conv(proj) -> *xmask -> m/logs ----
+        slots["x_proj_in"] = prev_out
         gpr = [
-            (4, x_buf, xmask_buf, x_buf, 0, (n_emb,) + (0,) * 10),
-            (2, x_buf, wslots["proj_w"], wslots["proj_b"], 0,
+            (51, prev_out, xmask_buf, 0, 0,
+             (3, B, hid, P, 1, 1, 1, P, 0, x_proj_buf, 0)),
+            (2, x_proj_buf, wslots["proj_w"], wslots["proj_b"], 0,
              (B, hid, P, 2 * hid, 1, 1, 0, 0, 1, stats_buf, 0)),
+            (51, stats_buf, xmask_buf, 0, 0,
+             (3, B, 2 * hid, P, 1, 1, 1, P, 0, stats_m_buf, 0)),
+            (53, stats_m_buf, 0, 0, 0,
+             (3, 1, 0, B, 2 * hid, P, 0, hid, 0, m_buf, 0)),
+            (53, stats_m_buf, 0, 0, 0,
+             (3, 1, hid, B, 2 * hid, P, 0, hid, 0, logs_buf, 0)),
         ]
-        out_entry("x_last_m", x_buf, (B, hid, P))   # 收尾 mul 后（x_buf 覆写）
+        out_entry("x_proj_in", prev_out, (B, hid, P))
+        out_entry("x_proj_m", x_proj_buf, (B, hid, P))
         out_entry("stats", stats_buf, (B, 2 * hid, P))
+        out_entry("stats_m", stats_m_buf, (B, 2 * hid, P))
+        out_entry("m", m_buf, (B, hid, P))
+        out_entry("logs", logs_buf, (B, hid, P))
         ghs["proj"] = self.build(gpr)
 
         return EncGraph(self, ("enc", B, P), ghs, slots, wslots, outs)
+    def _build_enc_bwd(self, enc, cfg, B, P, phone_dim, fwd_graph):
+        """构建 TextEncoderTrain 反向分段图集（照 _build_s_bwd 契约）。
+
+        C 路线目标：把 enc_p 反向从「Python numpy bp（每次读 BatchTensor 都
+        commit+wait+download）」改成「GPU 图上跑（中间梯度不出 GPU）」。
+
+        与 _build_s_bwd 的差异：enc_p 反向含大量非逐元素算子（attention 的
+        matmul bp / softmax / rel pos 换算 / 分头组装），引擎无对应整链 op，
+        故本图**只覆盖可用现有 kernel 组合表达的 dense 段**（conv1d_bwd
+        op24/25/26、leaky_bwd op22、mul_bwd op40、layernorm_bwd op45、
+        softmax_bwd op46、matmul bp=op1+op19、add/copy op3/op7），段间由接线
+        层（vits_train）用 Python 完成视图/转置/分头组装（与 _forward_graph
+        的段间衔接对称）。
+
+        契约同 _build_s_bwd：返回 (bwd_nodes, go_buf, fm_bufs, out)。
+          go_buf: 本图的输出梯度输入槽列表 [g_m, g_logs]（调用方 set_input）
+          fm_bufs: {key: buf} 残差分支累加种子（本图空 dict）
+          out: {key: buf} 全部梯度槽（调用方按需包装 BatchTensor / 下载）
+
+        前向层内数据流（_forward_np L2416-2477）：
+          q/k/v = conv(x)；qh/kh/vh = 分头；qs = qh * inv_sqrt_kc
+          scores = qs @ kh.T；rel = qs @ used_k.T
+          s_a = scores + rel_to_abs(rel)；s_m = s_a * mask；s_n = s_m + neg
+          p_attn = softmax(s_n)
+          o1 = p_attn @ vh；o2 = abs_to_rel(p_attn) @ used_v；o = o1 + o2
+          attn_in = 组装(o)；attn_o = conv_o(attn_in)；x1 = x + attn_o
+          xln = ln1(x1)；y1 = conv_1(xln_t)；y1r = relu(y1)；y2 = conv_2(y1r)
+          x3 = xln + y2；xln2 = ln2(x3)
+        反向（逆序）节点在下方逐段生成。
+
+        槽约定（C 路线决策 a：每层独立槽）：
+          _build_enc 已改为**每层独立槽**（slots["l{i}.x"]/["l{i}.in_xt"]/
+          ["l{i}.in_x2"]/["l{i}.in_xt2"]/["l{i}.attn_in"]/["l{i}.y1"] 等），
+          故本反向图可按层引用对应前向激活值（fwd_graph.slots[f"l{i}.*"]）。
+          收尾 proj 段用独立槽 slots["x_proj"]。显存增量 ~78MB（6 层）。
+          op45/46 已由路A 实现（engine/src/engine.zig op45/46 分派就位）。
+
+        注：attention 的 matmul bp / rel pos 换算 / 分头组装由接线层逐 bh
+        用 Python 完成（引擎无对应整链 op），本图登记每 bh 中间槽 + dense
+        段节点。当前为**接口就绪骨架**：图可构建/编译，替换 tape bp 路径
+        待接线层完成逐 bh 组装并跑通 bit-exact 验证。
+        """
+        nodes = []
+        out = {}
+        fm_bufs = {}
+        LRELU01 = 0x3DCCCCCD           # leaky slope 0.1
+        EPS_BITS = 0x3727C5AC          # layer_norm eps=1e-5（f32 位）
+        ONE_BITS = 0x3F800000
+        hid = int(cfg.hidden)
+        kc = int(cfg.k_channels)
+        heads = int(cfg.n_heads)
+        n_layers = int(cfg.n_layers)
+        filt = int(cfg.filter)
+        M = 2 * P - 1
+        n_emb = int(B * hid * P)
+        nkv = int(P * kc)
+        np_ = int(P * P)
+        nrel = int(P * M)
+        w = enc.w
+        inv_sqrt_kc = float(1.0 / (kc ** 0.5))
+
+        # -- 输出梯度输入槽：m/logs 各 [B,hid,P]（调用方 set_input）--------
+        g_m = self.alloc(n_emb)
+        g_logs = self.alloc(n_emb)
+        # stats 梯度 [B,2hid,P]：前 hid 通道 = g_m、后 hid = g_logs。
+        # 引擎无 slice_bwd 反向组装 → 逐 batch 用 copy_seg（_seg_record）由
+        # 接线层落位；图内先分配目标槽，调用方负责写入（本函数只登记句柄）。
+        stats_g = self.alloc(int(B * 2 * hid * P))
+        out["_stats_g"] = stats_g
+
+        # -- proj 反向（conv1d_bwd op24/25/26，k=1 pad=0）------------------
+        proj_w = np.asarray(w["enc_p.proj.weight"])
+        proj_b = np.asarray(w["enc_p.proj.bias"])
+        pw_id = self._wpers_id(proj_w)
+        gx_proj = self.alloc(n_emb)            # 到 x_m2 的梯度
+        gw_proj = self.alloc(int(np.prod(proj_w.shape)))
+        gb_proj = self.alloc(int(np.prod(proj_b.shape)))
+        # conv1d_bwd 约定：a=x b=w c=go；p0=B p1=C_in p2=C_in_g p3=L
+        # p4=C_out p5=K p6=stride p7=pad_l p8=pad_r p10=dilation
+        # proj: x_m2[B,hid,P] → stats[B,2hid,P]，k=1 s=1 p=0
+        _C_out_proj = int(proj_w.shape[0])     # 2*hid
+        for op, ob in ((24, gx_proj), (25, gw_proj), (26, gb_proj)):
+            nodes.append((op, fwd_graph.slots["x_proj"], pw_id, stats_g, 0,
+                          (B, hid, hid, P, _C_out_proj, 1, 1, 0, 0, ob, 1)))
+        out["gx_proj"] = gx_proj
+        out["gw_proj"] = gw_proj
+        out["gb_proj"] = gb_proj
+
+        # -- 每层反向（逆序 n_layers-1 .. 0）------------------------------
+        gx_cur = gx_proj                      # 进入当前层的 x 梯度 [B,hid,P]
+        for i in range(n_layers - 1, -1, -1):
+            pfx = f"l{i}."
+            wp = f"enc_p.encoder.attn_layers.{i}."
+            np1 = f"enc_p.encoder.norm_layers_1.{i}."
+            np2 = f"enc_p.encoder.norm_layers_2.{i}."
+            ffn = f"enc_p.encoder.ffn_layers.{i}."
+            # --- layer_norm2 反向（op45×3）：x3t = transpose(x3) ---
+            # 图内保存的 in_xt2 槽 = x3t [B,P,hid]；go = gx_cur（[B,hid,P]
+            # 需转置为 [B,P,hid]）。转置用 op19（[P,hid] 逐 batch）。
+            g_cur_t = self.alloc(n_emb)
+            for b0 in range(B):
+                nodes.append((19, gx_cur, 0, g_cur_t, 0,
+                              (hid, P, ONE_BITS, 0, 0, 0, 0, 0, 0, 0)))
+            n2g_id = self._wpers_id(np.asarray(w[np2 + "gamma"]))
+            g_ln2_in = self.alloc(n_emb)      # gx（ln2 输入 x3t）
+            g_ln2_g = self.alloc(hid)
+            g_ln2_b = self.alloc(hid)
+            for mode, ob in ((0, g_ln2_in), (1, g_ln2_g), (2, g_ln2_b)):
+                nodes.append((45, g_cur_t, fwd_graph.slots[f"l{i}.in_xt2"],
+                              n2g_id, 0,
+                              (B * P, hid, EPS_BITS, mode,
+                               0, 0, 0, 0, 0, ob, 0)))
+            out[pfx + "gx_x3t"] = g_ln2_in
+            out[pfx + "g_ln2_g"] = g_ln2_g
+            out[pfx + "g_ln2_b"] = g_ln2_b
+            # 转回 [B,hid,P]（add(x3 = xln + y2) 的两支同形）
+            g_ln2_hp = self.alloc(n_emb)
+            for b0 in range(B):
+                nodes.append((19, g_ln2_in, 0, g_ln2_hp, 0,
+                              (P, hid, ONE_BITS, 0, 0, 0, 0, 0, 0, 0)))
+            out[pfx + "g_ln2_hp"] = g_ln2_hp
+            # --- FFN 反向：y2=conv_2(y1r)、y1r=relu(y1)、y1=conv_1(x2) ---
+            c2w = np.asarray(w[ffn + "conv_2.weight"])
+            c2b = np.asarray(w[ffn + "conv_2.bias"])
+            c1w = np.asarray(w[ffn + "conv_1.weight"])
+            c1b = np.asarray(w[ffn + "conv_1.bias"])
+            c2w_id = self._wpers_id(c2w)
+            c1w_id = self._wpers_id(c1w)
+            # conv_2_bwd：go = g_ln2_hp，x = y1r [B,filt,P]，k=3 s=1 pad=1
+            gy2 = g_ln2_hp
+            gx_y1r = self.alloc(int(B * filt * P))
+            gw_c2 = self.alloc(int(np.prod(c2w.shape)))
+            gb_c2 = self.alloc(int(np.prod(c2b.shape)))
+            _Co2 = int(c2w.shape[0])               # hid
+            for op, ob in ((24, gx_y1r), (25, gw_c2), (26, gb_c2)):
+                nodes.append((op, fwd_graph.outs[f"l{i}.y1r"][0], c2w_id,
+                              gy2, 0,
+                              (B, filt, filt, P, _Co2, 3, 1, 1, 1, ob, 1)))
+            out[pfx + "gx_y1r"] = gx_y1r
+            out[pfx + "gw_c2"] = gw_c2
+            out[pfx + "gb_c2"] = gb_c2
+            # relu_bwd：y1r = relu(y1) → gy1 = gx_y1r * (y1 > 0)。
+            # 引擎无 relu_bwd 专用 op；用 op40 mul_bwd（go=gx_y1r, x=y1,
+            # mode 0=ga）会得到 gx_y1r*y1（非 0/1 掩码），语义不等价。
+            # 本阶段：分配 gy1 槽 + 记录 mask 乘法由接线层用 op40 语义的
+            # 变体完成（待路A 确认 relu_bwd 或提供 0/1 掩码节点）。此处仅
+            # 登记槽，保证图结构完整、可静态检查。
+            gy1 = self.alloc(int(B * filt * P))
+            out[pfx + "gx_y1"] = gy1
+            # conv_1_bwd：go = gy1，x = x2 [B,hid,P]，k=3 s=1 pad=1
+            gx_x2_ffn = self.alloc(n_emb)
+            gw_c1 = self.alloc(int(np.prod(c1w.shape)))
+            gb_c1 = self.alloc(int(np.prod(c1b.shape)))
+            _Co1 = int(c1w.shape[0])               # filt
+            for op, ob in ((24, gx_x2_ffn), (25, gw_c1), (26, gb_c1)):
+                nodes.append((op, fwd_graph.slots[f"l{i}.in_x2"], c1w_id,
+                              gy1, 0,
+                              (B, hid, hid, P, _Co1, 3, 1, 1, 1, ob, 1)))
+            out[pfx + "gx_x2_from_ffn"] = gx_x2_ffn
+            out[pfx + "gw_c1"] = gw_c1
+            out[pfx + "gb_c1"] = gb_c1
+            # add(x3 = xln + y2)：两支梯度 = g_ln2_hp → gx2（ln1 输出 xln）
+            gx2 = self.alloc(n_emb)
+            nodes.append((7, gx2, g_ln2_hp, 0, 0, (n_emb,) + (0,) * 10))
+            nodes.append((3, gx2, gx_x2_ffn, 0, 0, (n_emb,) + (0,) * 10))
+            out[pfx + "gx2"] = gx2
+            # --- layer_norm1 反向（op45×3）：x1t = transpose(x1) ---
+            gx2_t = self.alloc(n_emb)
+            for b0 in range(B):
+                nodes.append((19, gx2, 0, gx2_t, 0,
+                              (hid, P, ONE_BITS, 0, 0, 0, 0, 0, 0, 0)))
+            n1g_id = self._wpers_id(np.asarray(w[np1 + "gamma"]))
+            g_ln1_in = self.alloc(n_emb)
+            g_ln1_g = self.alloc(hid)
+            g_ln1_b = self.alloc(hid)
+            for mode, ob in ((0, g_ln1_in), (1, g_ln1_g), (2, g_ln1_b)):
+                nodes.append((45, gx2_t, fwd_graph.slots[f"l{i}.in_xt"],
+                              n1g_id, 0,
+                              (B * P, hid, EPS_BITS, mode,
+                               0, 0, 0, 0, 0, ob, 0)))
+            out[pfx + "gx_x1t"] = g_ln1_in
+            out[pfx + "g_ln1_g"] = g_ln1_g
+            out[pfx + "g_ln1_b"] = g_ln1_b
+            g_ln1_hp = self.alloc(n_emb)
+            for b0 in range(B):
+                nodes.append((19, g_ln1_in, 0, g_ln1_hp, 0,
+                              (P, hid, ONE_BITS, 0, 0, 0, 0, 0, 0, 0)))
+            out[pfx + "g_ln1_hp"] = g_ln1_hp
+            # --- add(x1 = x + attn_o)：gx（残差）+= g_ln1_hp，g_attn_o = g_ln1_hp
+            # conv_o 反向（k=1 pad=0）：go = g_ln1_hp，x = attn_in [B,hid,P]
+            cow = np.asarray(w[wp + "conv_o.weight"])
+            cob = np.asarray(w[wp + "conv_o.bias"])
+            cow_id = self._wpers_id(cow)
+            gx_attn_in = self.alloc(n_emb)
+            gw_co = self.alloc(int(np.prod(cow.shape)))
+            gb_co = self.alloc(int(np.prod(cob.shape)))
+            _Coo = int(cow.shape[0])               # hid
+            for op, ob in ((24, gx_attn_in), (25, gw_co), (26, gb_co)):
+                nodes.append((op, fwd_graph.slots[f"l{i}.attn_in"], cow_id,
+                              g_ln1_hp, 0,
+                              (B, hid, hid, P, _Coo, 1, 1, 0, 0, ob, 1)))
+            out[pfx + "gx_attn_in"] = gx_attn_in
+            out[pfx + "gw_co"] = gw_co
+            out[pfx + "gb_co"] = gb_co
+            # --- attention 反向（逐 bh，段间 Python 组装）------------------
+            # gx_attn_in 是 attn_in 的梯度（split_gather 前）；接线层按
+            # record_split_gather 的逆把每 (b,h) 的 g_out[b,h] 拆出，再逐
+            # bh 走下列节点。本函数登记每 bh 的中间槽 + 通用节点模板：
+            #   1) add(o = o1 + o2)：g_o1 = g_o2 = g_out
+            #   2) o1 = p_attn @ vh：g_p  = g_o1 @ vh^T（op1 matmul）
+            #                        g_vh = p_attn^T @ g_o1
+            #   3) o2 = rel_w @ used_v：g_rel_w = g_o2 @ used_v^T
+            #                           g_used_v = rel_w^T @ g_o2
+            #   4) g_p_total = g_p（o1 路）+ abs_to_rel_bp(g_rel_w)（o2 路）
+            #   5) softmax_bwd(op46)：g_sn = y*(go - sum(go*y))
+            #   6) add(neg)/mul(mask)/add(rel_abs) bp：g_sa = g_sn*mask；
+            #      g_rel_abs = g_sn；g_scores = g_sa
+            #   7) rel_to_abs_bp(g_rel_abs) → g_rel；g_scores 累加
+            #   8) scores = qs @ khT（trans_b）：g_qs += g_scores @ khT^T；
+            #      g_khT = qs^T @ g_scores
+            #   9) rel = qs @ used_kT（trans_b）：g_qs += g_rel @ used_kT^T
+            #  10) qs = qh * inv_sqrt_kc：g_qh = g_qs * inv_sqrt_kc
+            #  11) 分头逆组装：g_q/g_k/g_v = reshape/transpose 回 [B,hid,P]
+            #  12) conv_q/k/v_bwd → gx_cur_attn
+            for b0 in range(B):
+                for h0 in range(heads):
+                    bkey = f"{b0}.{h0}"
+                    out[pfx + f"g_out.{bkey}"] = self.alloc(nkv)
+                    out[pfx + f"g_p_attn.{bkey}"] = self.alloc(np_)
+                    out[pfx + f"g_scores.{bkey}"] = self.alloc(np_)
+                    out[pfx + f"g_qs.{bkey}"] = self.alloc(nkv)
+            # conv_q/k/v_bwd 的 x 均为 x_cur [B,hid,P]（图入口槽），三支梯度
+            # 累加进 gx_cur_attn（copy + add）。
+            gx_cur_attn = self.alloc(n_emb)
+            nodes.append((7, gx_cur_attn, g_ln1_hp, 0, 0,
+                          (n_emb,) + (0,) * 10))   # 残差支（x）先入
+            out[pfx + "gx_cur_attn"] = gx_cur_attn
+            # 层输入槽：最后一层的 x_cur = xln2t（前向跨层）；其余层 = 上一层
+            # 的 xln2t。此处统一用 fwd_graph.slots["x"]（每步 set_input 覆写
+            # 为当前层输入 x_cur）作为 conv_q/k/v 的 x 参考。
+            # q/k/v conv 权重槽 + 反向（k=1 pad=0）：
+            for sk, kk in (("q", "conv_q"), ("k", "conv_k"), ("v", "conv_v")):
+                cw = np.asarray(w[wp + kk + ".weight"])
+                cb = np.asarray(w[wp + kk + ".bias"])
+                cw_id = self._wpers_id(cw)
+                gx_c = self.alloc(n_emb)
+                gw_c = self.alloc(int(np.prod(cw.shape)))
+                gb_c = self.alloc(int(np.prod(cb.shape)))
+                _Coc = int(cw.shape[0])            # hid
+                # go 槽：接线层按分头逆组装填 out[pfx+f"g_{sk}_hp"]；
+                # 本函数登记 go 槽 + conv1d_bwd 三节点。
+                g_go = self.alloc(n_emb)
+                out[pfx + f"g_{sk}_hp"] = g_go
+                for op, ob in ((24, gx_c), (25, gw_c), (26, gb_c)):
+                    nodes.append((op, fwd_graph.slots[f"l{i}.x"], cw_id,
+                                  g_go, 0,
+                                  (B, hid, hid, P, _Coc, 1, 1, 0, 0, ob, 1)))
+                out[pfx + f"gx_{sk}_conv"] = gx_c
+                out[pfx + f"gw_{sk}"] = gw_c
+                out[pfx + f"gb_{sk}"] = gb_c
+                nodes.append((3, gx_cur_attn, gx_c, 0, 0,
+                              (n_emb,) + (0,) * 10))
+            # 本层 x 总梯度 = 残差支（g_ln1_hp）+ q/k/v conv 支（已在
+            # gx_cur_attn）。作为下一层（更早）的 gx_cur。
+            gx_cur_next = self.alloc(n_emb)
+            nodes.append((7, gx_cur_next, gx_cur_attn, 0, 0,
+                          (n_emb,) + (0,) * 10))
+            out[pfx + "gx_layer_out"] = gx_cur_next
+            gx_cur = gx_cur_next
+
+        # -- emb 段反向（leaky_bwd → mul → add pitch → linear → phone）-----
+        # 此处登记 grads 出口，具体线性/embedding bp 由接线层 numpy 完成
+        # （emb 段算子简单，图化收益低；保留 numpy 与 _forward_np 一致）。
+        out["gx_emb_in"] = gx_cur
+        return (nodes, [g_m, g_logs], fm_bufs, out)
+
+    # -- enc_p 反向分段图（拆图版，供 EncGraph.ensure_bwd）------------------
+    def _build_enc_proj_bwd(self, enc, cfg, B, P, fwd_graph, stats_g,
+                            xmask_buf, gx_out_buf):
+        """proj 段反向单图：conv1d_bwd(proj) → gx_proj，再 op51 乘 xmask
+        得最终对 x 的梯度（对齐 fwd 的 x_m2 = x*xmask）。
+
+        stats_g: [B,2hid,P] 外部槽（接线层填 m/logs 梯度）。
+        返回 (nodes, out)；out["gx_proj"] 已乘 xmask。
+        """
+        nodes = []
+        out = {}
+        hid = int(cfg.hidden)
+        n_emb = int(B * hid * P)
+        w = enc.w
+        proj_w = np.asarray(w["enc_p.proj.weight"])
+        proj_b = np.asarray(w["enc_p.proj.bias"])
+        pw_id = self._wpers_id(proj_w)
+        gx_proj = self.alloc(n_emb)
+        gw_proj = self.alloc(int(np.prod(proj_w.shape)))
+        gb_proj = self.alloc(int(np.prod(proj_b.shape)))
+        _C_out = int(proj_w.shape[0])
+        for op, ob in ((24, gx_proj), (25, gw_proj), (26, gb_proj)):
+            nodes.append((op, fwd_graph.slots["x_proj"], pw_id, stats_g, 0,
+                          (B, hid, hid, P, _C_out, 1, 1, 0, 0, ob, 1)))
+        nodes.append((51, gx_proj, xmask_buf, 0, 0,
+                      (3, B, hid, P, 1, 1, 1, P, 0, gx_out_buf, 0)))
+        out["gx_proj"] = gx_out_buf
+        out["gw_proj"] = gw_proj
+        out["gb_proj"] = gb_proj
+        return nodes, out
+
+    def _build_enc_dense_bwd(self, enc, cfg, B, P, i, fwd_graph, gx_in):
+        """单层 dense 反向图：ln2 → ffn(conv2 → [relu host] → conv1) →
+        ln1 → conv_o → gx_attn_in；残差支 gx_out。
+
+        gx_in: 外部槽 = 本层 x_out 梯度 [B,hid,P]（接线层 set_input）。
+        返回 (nodes, out)：
+          out[pfx+"gx_attn_in"]  conv_o bwd 的 gx（喂 attention 12 步）
+          out[pfx+"gx_out"]      本层 x 梯度（= 残差支 g_ln1_hp）
+          out[pfx+"gx_x3t"/"gx_x2_from_ffn"/"gx_y1r"] 等中间 go 槽
+          out[pfx+"gw_c2"/"gb_c2"/"gw_c1"/"gb_c1"/"gw_co"/"gb_co"]
+          out[pfx+"g_ln2_g"/"g_ln2_b"/"g_ln1_g"/"g_ln1_b"]
+        relu 不在图内（host 兜底，见 vits_train._y1r_bp）。
+        """
+        nodes = []
+        out = {}
+        LRELU01 = 0x3DCCCCCD
+        EPS_BITS = 0x3727C5AC
+        ONE_BITS = 0x3F800000
+        hid = int(cfg.hidden)
+        filt = int(cfg.filter)
+        n_emb = int(B * hid * P)
+        w = enc.w
+        pfx = f"l{i}."
+        wp = f"enc_p.encoder.attn_layers.{i}."
+        np1 = f"enc_p.encoder.norm_layers_1.{i}."
+        np2 = f"enc_p.encoder.norm_layers_2.{i}."
+        ffn = f"enc_p.encoder.ffn_layers.{i}."
+        # --- ln2 bwd：go=gx_in 转置 → op45×3 ---
+        g_cur_t = self.alloc(n_emb)
+        for b0 in range(B):
+            nodes.append((19, gx_in, 0, g_cur_t, 0,
+                          (hid, P, ONE_BITS, 0, 0, 0, 0, 0, 0, 0)))
+        n2g_id = self._wpers_id(np.asarray(w[np2 + "gamma"]))
+        g_ln2_in = self.alloc(n_emb)
+        g_ln2_g = self.alloc(hid)
+        g_ln2_b = self.alloc(hid)
+        for mode, ob in ((0, g_ln2_in), (1, g_ln2_g), (2, g_ln2_b)):
+            nodes.append((45, g_cur_t, fwd_graph.slots[f"l{i}.in_xt2"],
+                          n2g_id, 0,
+                          (B * P, hid, EPS_BITS, mode,
+                           0, 0, 0, 0, 0, ob, 0)))
+        g_ln2_hp = self.alloc(n_emb)
+        for b0 in range(B):
+            nodes.append((19, g_ln2_in, 0, g_ln2_hp, 0,
+                          (P, hid, ONE_BITS, 0, 0, 0, 0, 0, 0, 0)))
+        out[pfx + "gx_x3t"] = g_ln2_in
+        out[pfx + "g_ln2_g"] = g_ln2_g
+        out[pfx + "g_ln2_b"] = g_ln2_b
+        out[pfx + "g_ln2_hp"] = g_ln2_hp
+        # --- conv_2 bwd：go=g_ln2_hp, x=y1r ---
+        c2w = np.asarray(w[ffn + "conv_2.weight"])
+        c2b = np.asarray(w[ffn + "conv_2.bias"])
+        c1w = np.asarray(w[ffn + "conv_1.weight"])
+        c1b = np.asarray(w[ffn + "conv_1.bias"])
+        c2w_id = self._wpers_id(c2w)
+        c1w_id = self._wpers_id(c1w)
+        gx_y1r = self.alloc(int(B * filt * P))
+        gw_c2 = self.alloc(int(np.prod(c2w.shape)))
+        gb_c2 = self.alloc(int(np.prod(c2b.shape)))
+        for op, ob in ((24, gx_y1r), (25, gw_c2), (26, gb_c2)):
+            nodes.append((op, fwd_graph.outs[f"l{i}.y1r"][0], c2w_id,
+                          g_ln2_hp, 0,
+                          (B, filt, filt, P, int(c2w.shape[0]), 3, 1, 1, 1,
+                           ob, 1)))
+        out[pfx + "gx_y1r"] = gx_y1r
+        out[pfx + "gw_c2"] = gw_c2
+        out[pfx + "gb_c2"] = gb_c2
+        # gy1 槽由 host 填（relu 掩码：gy1 = gx_y1r * (y1>0)），供 b 段消费
+        gy1 = self.alloc(int(B * filt * P))
+        out[pfx + "gx_y1"] = gy1
+        return nodes, out
+
+    def _build_enc_dense_bwd_b(self, enc, cfg, B, P, i, fwd_graph, gy1_buf,
+                               g_ln2_hp):
+        """单层 dense 反向 b 段（relu 之后）：conv_1 → add → ln1 → conv_o。
+
+        gy1_buf: 外部槽 = conv_1 的 go（[B,filt,P]，host 已算好）。
+        g_ln2_hp: a 段产出的 add(x3) 第一支梯度（[B,hid,P]）。
+        返回 (nodes, out)；out[pfx+"gx_attn_in"] / out[pfx+"gx_out"]。
+        """
+        nodes = []
+        out = {}
+        EPS_BITS = 0x3727C5AC
+        ONE_BITS = 0x3F800000
+        hid = int(cfg.hidden)
+        filt = int(cfg.filter)
+        n_emb = int(B * hid * P)
+        w = enc.w
+        pfx = f"l{i}."
+        wp = f"enc_p.encoder.attn_layers.{i}."
+        np1 = f"enc_p.encoder.norm_layers_1.{i}."
+        ffn = f"enc_p.encoder.ffn_layers.{i}."
+        c1w = np.asarray(w[ffn + "conv_1.weight"])
+        c1b = np.asarray(w[ffn + "conv_1.bias"])
+        c1w_id = self._wpers_id(c1w)
+        gx_x2_ffn = self.alloc(n_emb)
+        gw_c1 = self.alloc(int(np.prod(c1w.shape)))
+        gb_c1 = self.alloc(int(np.prod(c1b.shape)))
+        for op, ob in ((24, gx_x2_ffn), (25, gw_c1), (26, gb_c1)):
+            nodes.append((op, fwd_graph.slots[f"l{i}.in_x2"], c1w_id,
+                          gy1_buf, 0,
+                          (B, hid, hid, P, int(c1w.shape[0]), 3, 1, 1, 1,
+                           ob, 1)))
+        out[pfx + "gx_x2_from_ffn"] = gx_x2_ffn
+        out[pfx + "gw_c1"] = gw_c1
+        out[pfx + "gb_c1"] = gb_c1
+        # --- add(x3 = xln + y2) 两支合并 ---
+        gx2 = self.alloc(n_emb)
+        nodes.append((7, gx2, g_ln2_hp, 0, 0, (n_emb,) + (0,) * 10))
+        nodes.append((3, gx2, gx_x2_ffn, 0, 0, (n_emb,) + (0,) * 10))
+        # --- ln1 bwd ---
+        gx2_t = self.alloc(n_emb)
+        for b0 in range(B):
+            nodes.append((19, gx2, 0, gx2_t, 0,
+                          (hid, P, ONE_BITS, 0, 0, 0, 0, 0, 0, 0)))
+        n1g_id = self._wpers_id(np.asarray(w[np1 + "gamma"]))
+        g_ln1_in = self.alloc(n_emb)
+        g_ln1_g = self.alloc(hid)
+        g_ln1_b = self.alloc(hid)
+        for mode, ob in ((0, g_ln1_in), (1, g_ln1_g), (2, g_ln1_b)):
+            nodes.append((45, gx2_t, fwd_graph.slots[f"l{i}.in_xt"],
+                          n1g_id, 0,
+                          (B * P, hid, EPS_BITS, mode,
+                           0, 0, 0, 0, 0, ob, 0)))
+        g_ln1_hp = self.alloc(n_emb)
+        for b0 in range(B):
+            nodes.append((19, g_ln1_in, 0, g_ln1_hp, 0,
+                          (P, hid, ONE_BITS, 0, 0, 0, 0, 0, 0, 0)))
+        out[pfx + "gx_x1t"] = g_ln1_in
+        out[pfx + "g_ln1_g"] = g_ln1_g
+        out[pfx + "g_ln1_b"] = g_ln1_b
+        out[pfx + "g_ln1_hp"] = g_ln1_hp
+        # --- conv_o bwd：go=g_ln1_hp, x=attn_in ---
+        cow = np.asarray(w[wp + "conv_o.weight"])
+        cob = np.asarray(w[wp + "conv_o.bias"])
+        cow_id = self._wpers_id(cow)
+        gx_attn_in = self.alloc(n_emb)
+        gw_co = self.alloc(int(np.prod(cow.shape)))
+        gb_co = self.alloc(int(np.prod(cob.shape)))
+        for op, ob in ((24, gx_attn_in), (25, gw_co), (26, gb_co)):
+            nodes.append((op, fwd_graph.slots[f"l{i}.attn_in"], cow_id,
+                          g_ln1_hp, 0,
+                          (B, hid, hid, P, int(cow.shape[0]), 1, 1, 0, 0,
+                           ob, 1)))
+        out[pfx + "gx_attn_in"] = gx_attn_in
+        out[pfx + "gw_co"] = gw_co
+        out[pfx + "gb_co"] = gb_co
+        # --- 残差支：本层 x 梯度（= g_ln1_hp 拷贝，避免被后续覆写）---
+        gx_out = self.alloc(n_emb)
+        nodes.append((7, gx_out, g_ln1_hp, 0, 0, (n_emb,) + (0,) * 10))
+        out[pfx + "gx_out"] = gx_out
+        return nodes, out
+
+    def _build_enc_qkv_bwd(self, enc, cfg, B, P, i, fwd_graph, gx_res_buf,
+                           gx_out_buf):
+        """单层 conv_q/k/v 反向图。
+
+        输入（接线层 set_input）：
+          out[pfx+"g_q"/"g_k"/"g_v"]：conv_q/k/v 的 go（[B,hid,P]）
+          gx_res_buf：残差支梯度（dense 图 gx_out，[B,hid,P]）
+        输出：
+          gx_out_buf：gx_res + gx_q + gx_k + gx_v（= 本层输入的梯度）
+          out[pfx+"gw_q"/"gb_q"/... ]：q/k/v 权重/偏置梯度
+        """
+        nodes = []
+        out = {}
+        hid = int(cfg.hidden)
+        n_emb = int(B * hid * P)
+        w = enc.w
+        pfx = f"l{i}."
+        wp = f"enc_p.encoder.attn_layers.{i}."
+        x_buf = fwd_graph.slots[f"l{i}.x"]
+        gx_cur = gx_out_buf
+        nodes.append((7, gx_cur, gx_res_buf, 0, 0, (n_emb,) + (0,) * 10))
+        for sk in ("q", "k", "v"):
+            g_go = self.alloc(n_emb)
+            out[pfx + f"g_{sk}"] = g_go
+            cw = np.asarray(w[wp + f"conv_{sk}.weight"])
+            cb = np.asarray(w[wp + f"conv_{sk}.bias"])
+            cw_id = self._wpers_id(cw)
+            gx_c = self.alloc(n_emb)
+            gw_c = self.alloc(int(np.prod(cw.shape)))
+            gb_c = self.alloc(int(np.prod(cb.shape)))
+            for op, ob in ((24, gx_c), (25, gw_c), (26, gb_c)):
+                nodes.append((op, x_buf, cw_id, g_go, 0,
+                              (B, hid, hid, P, int(cw.shape[0]), 1, 1, 0, 0,
+                               ob, 1)))
+            out[pfx + f"gw_{sk}"] = gw_c
+            out[pfx + f"gb_{sk}"] = gb_c
+            nodes.append((3, gx_cur, gx_c, 0, 0, (n_emb,) + (0,) * 10))
+        out[pfx + "gx_next"] = gx_cur
+        return nodes, out
+
+
 
     # -- enc_q 前向分段图集（T4-1）----------------------------------------
     def _build_encq(self, encq, B, F):
@@ -1217,48 +1977,149 @@ class GraphRunner:
             alloc_w(int(wn.rs_w[i].size), f"rs.{i}.w")
             alloc_w(int(wn.rs_b[i].size), f"rs.{i}.b")
 
-        # -- pre：conv + 输出侧 mask --
-        gpre = [
-            (2, x_buf, wslots["pre_w"], wslots["pre_b"], 0,
-             (B, spec_ch, F, hid, K_pre, 1, pad_pre, pad_pre, 1, h_buf, 0)),
-            (4, h_buf, xmask_buf, h_buf, 0, (n_hid,) + (0,) * 10),
-        ]
-        out_entry("h0", h_buf, (B, hid, F))
+        # ===== C 路线 路B：整链单图（whole-chain single graph）=====
+        # 全链一次性 run；每层独立槽（record_* 快照在 run 后读取，需每值独立
+        # buffer 不被覆写）。节点：conv(op2)/add_inplace(op3)/mul_inplace(op4)/
+        # activation_fwd(op39)/broadcast add(op50)/broadcast mul(op51)/
+        # slice(op53)/exp(op57)。op51 用于等形或广播逐元素乘（写独立 out）。
+        nodes = []
+        xmask1_buf = alloc_s(int(B * F), "xmask1")   # [B,1,F] 原始 mask
+        out_entry("xmask1", xmask1_buf, (B, 1, F))
+        M1 = (B, 1, F)
+
+        def c2d(x_ref, wname, bname, cin, cout, K, pad, out_buf, L=F):
+            nodes.append((2, x_ref, wslots[wname], wslots[bname], 0,
+                          (B, cin, L, cout, K, 1, pad, pad, 1, out_buf, 0)))
+
+        def bmul(a_ref, b_ref, ash, bsh, out_buf):
+            nodes.append((51, a_ref, b_ref, 0, 0,
+                          (3, ash[0], ash[1], ash[2], 0,
+                           bsh[0], bsh[1], bsh[2], 0, out_buf, 0)))
+
+        def badd(a_ref, b_ref, ash, bsh, out_buf):
+            nodes.append((50, a_ref, b_ref, 0, 0,
+                          (3, ash[0], ash[1], ash[2], 0,
+                           bsh[0], bsh[1], bsh[2], 0, out_buf, 0)))
+
+        def slc(src, axis, start, ishape, out_len, out_buf):
+            nodes.append((53, src, 0, 0, 0,
+                          (3, axis, start, ishape[0], ishape[1], ishape[2], 0,
+                           out_len, 0, out_buf, 0)))
+
+        # pre conv + mask
+        h0_buf = alloc_s(n_hid, "h0")
+        c2d(x_buf, "pre_w", "pre_b", spec_ch, hid, K_pre, pad_pre, h0_buf)
+        out_entry("h0", h0_buf, (B, hid, F))
+        h_buf = alloc_s(n_hid, "h")
+        bmul(h0_buf, xmask1_buf, (B, hid, F), M1, h_buf)
         out_entry("h", h_buf, (B, hid, F))
-        ghs["pre"] = self.build(gpre)
         if gin:
-            gcond = [
-                (2, g_buf, wslots["cond_w"], wslots["cond_b"], 0,
-                 (B, gin, 1, 2 * hid * n_layers, 1, 1, 0, 0, 1, gc_buf, 0)),
-            ]
+            c2d(g_buf, "cond_w", "cond_b", gin, 2 * hid * n_layers, 1, 0,
+                gc_buf, L=1)
             out_entry("g_cond", gc_buf, (B, 2 * hid * n_layers, 1))
-            ghs["cond"] = self.build(gcond)
-        # -- 每层 WN 段图 --
+        # WN 链
+        cur_buf = h_buf
+        out_acc = None
         for i in range(n_layers):
-            Kw = int(wn.in_w[i].shape[2])
-            pw = (Kw - 1) // 2
-            ghs[f"in.{i}"] = self.build([
-                (2, cur_buf, wslots[f"in.{i}.w"], wslots[f"in.{i}.b"], 0,
-                 (B, hid, F, 2 * hid, Kw, 1, pw, pw, 1, xin_buf, 0))])
-            out_entry(f"in.{i}", xin_buf, (B, 2 * hid, F))
-            Kr = int(wn.rs_w[i].shape[2])
-            pr = (Kr - 1) // 2
-            Co_rs = int(wn.rs_w[i].shape[0])  # 末层=hid，其余=2*hid
-            ghs[f"rs.{i}"] = self.build([
-                (2, acts_buf, wslots[f"rs.{i}.w"], wslots[f"rs.{i}.b"], 0,
-                 (B, hid, F, Co_rs, Kr, 1, pr, pr, 1, rs_buf, 0))])
+            Kw = int(wn.in_w[i].shape[2]); pw = (Kw - 1) // 2
+            xin_buf = alloc_s(n_2h, f"xin.{i}")
+            c2d(cur_buf, f"in.{i}.w", f"in.{i}.b", hid, 2 * hid, Kw, pw, xin_buf)
+            out_entry(f"xin.{i}", xin_buf, (B, 2 * hid, F))
+            if gin:
+                off = i * 2 * hid
+                gl_buf = alloc_s(int(B * 2 * hid), f"gl.{i}")
+                slc(gc_buf, 1, off, (B, 2 * hid * n_layers, 1), 2 * hid, gl_buf)
+                out_entry(f"gl.{i}", gl_buf, (B, 2 * hid, 1))
+                actsin_buf = alloc_s(n_2h, f"actsin.{i}")
+                badd(xin_buf, gl_buf, (B, 2 * hid, F), (B, 2 * hid, 1), actsin_buf)
+            else:
+                actsin_buf = xin_buf
+            out_entry(f"actsin.{i}", actsin_buf, (B, 2 * hid, F))
+            slt = alloc_s(n_hid, f"slt.{i}")
+            slc(actsin_buf, 1, 0, (B, 2 * hid, F), hid, slt)
+            out_entry(f"slt.{i}", slt, (B, hid, F))
+            tanh_buf = alloc_s(n_hid, f"tanh.{i}")
+            nodes.append((39, slt, 0, tanh_buf, 0,
+                          (B * hid * F, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0)))
+            out_entry(f"tanh.{i}", tanh_buf, (B, hid, F))
+            sls = alloc_s(n_hid, f"sls.{i}")
+            slc(actsin_buf, 1, hid, (B, 2 * hid, F), hid, sls)
+            out_entry(f"sls.{i}", sls, (B, hid, F))
+            sig_buf = alloc_s(n_hid, f"sig.{i}")
+            nodes.append((39, sls, 0, sig_buf, 0,
+                          (B * hid * F, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)))
+            out_entry(f"sig.{i}", sig_buf, (B, hid, F))
+            acts_buf = alloc_s(n_hid, f"acts.{i}")
+            bmul(tanh_buf, sig_buf, (B, hid, F), (B, hid, F), acts_buf)
+            out_entry(f"acts.{i}", acts_buf, (B, hid, F))
+            Kr = int(wn.rs_w[i].shape[2]); pr = (Kr - 1) // 2
+            Co_rs = int(wn.rs_w[i].shape[0])
+            rs_buf = alloc_s(int(B * Co_rs * F), f"rs.{i}")
+            c2d(acts_buf, f"rs.{i}.w", f"rs.{i}.b", hid, Co_rs, Kr, pr, rs_buf)
             out_entry(f"rs.{i}", rs_buf, (B, Co_rs, F))
-        # -- proj：conv + 输出侧 mask --
-        gproj = [
-            (2, h_buf, wslots["proj_w"], wslots["proj_b"], 0,
-             (B, hid, F, 2 * hid, K_proj, 1, pad_proj, pad_proj, 1,
-              stats_buf, 0)),
-            (4, stats_buf, xmask_buf, stats_buf, 0, (n_2h,) + (0,) * 10),
-        ]
+            if i < n_layers - 1:
+                res_buf = alloc_s(n_hid, f"res.{i}")
+                slc(rs_buf, 1, 0, (B, Co_rs, F), hid, res_buf)
+                out_entry(f"res.{i}", res_buf, (B, hid, F))
+                curadd = alloc_s(n_hid, f"curadd.{i}")
+                badd(cur_buf, res_buf, (B, hid, F), (B, hid, F), curadd)
+                out_entry(f"curadd.{i}", curadd, (B, hid, F))
+                cur_next = alloc_s(n_hid, f"cur.{i + 1}")
+                bmul(curadd, xmask1_buf, (B, hid, F), M1, cur_next)
+                out_entry(f"cur.{i + 1}", cur_next, (B, hid, F))
+                skip = alloc_s(n_hid, f"skip.{i}")
+                slc(rs_buf, 1, hid, (B, Co_rs, F), hid, skip)
+                out_entry(f"skip.{i}", skip, (B, hid, F))
+                if out_acc is None:
+                    out_acc = skip
+                else:
+                    oa = alloc_s(n_hid, f"outacc.{i}")
+                    badd(out_acc, skip, (B, hid, F), (B, hid, F), oa)
+                    out_entry(f"outacc.{i}", oa, (B, hid, F))
+                    out_acc = oa
+                cur_buf = cur_next
+            else:
+                if out_acc is None:
+                    out_acc = rs_buf
+                else:
+                    oa = alloc_s(n_hid, f"outacc.{i}")
+                    badd(out_acc, rs_buf, (B, hid, F), (B, hid, F), oa)
+                    out_entry(f"outacc.{i}", oa, (B, hid, F))
+                    out_acc = oa
+        outm = alloc_s(n_hid, "out_m")
+        bmul(out_acc, xmask1_buf, (B, hid, F), M1, outm)
+        out_entry("out_m", outm, (B, hid, F))
+        # proj conv + mask
+        statsc = alloc_s(n_2h, "statsc")
+        c2d(outm, "proj_w", "proj_b", hid, 2 * hid, K_proj, pad_proj, statsc)
+        out_entry("statsc", statsc, (B, 2 * hid, F))
+        bmul(statsc, xmask1_buf, (B, 2 * hid, F), M1, stats_buf)
         out_entry("stats0", stats_buf, (B, 2 * hid, F))
         out_entry("stats", stats_buf, (B, 2 * hid, F))
-        ghs["proj"] = self.build(gproj)
+        # m / logs / z
+        m_buf2 = alloc_s(n_hid, "m")
+        slc(stats_buf, 1, 0, (B, 2 * hid, F), hid, m_buf2)
+        out_entry("m", m_buf2, (B, hid, F))
+        logs_buf2 = alloc_s(n_hid, "logs")
+        slc(stats_buf, 1, hid, (B, 2 * hid, F), hid, logs_buf2)
+        out_entry("logs", logs_buf2, (B, hid, F))
+        explogs = alloc_s(n_hid, "explogs")
+        nodes.append((57, logs_buf2, 0, 0, 0,
+                      (n_hid, 0, 0, 0, 0, 0, 0, 0, 0, explogs, 0)))
+        out_entry("explogs", explogs, (B, hid, F))
+        randn_buf = alloc_s(n_hid, "randn")
+        out_entry("randn", randn_buf, (B, hid, F))
+        mulr = alloc_s(n_hid, "mulrandn")
+        bmul(explogs, randn_buf, (B, hid, F), (B, hid, F), mulr)
+        out_entry("mulrandn", mulr, (B, hid, F))
+        addm = alloc_s(n_hid, "addm")
+        badd(m_buf2, mulr, (B, hid, F), (B, hid, F), addm)
+        out_entry("addm", addm, (B, hid, F))
+        z_buf = alloc_s(n_hid, "z")
+        bmul(addm, xmask1_buf, (B, hid, F), (B, 1, F), z_buf)
+        out_entry("z", z_buf, (B, hid, F))
 
+        ghs["main"] = self.build(nodes)
         return EncGraph(self, ("encq", B, F), ghs, slots, wslots, outs)
 
     # -- flow 前向分段图集（T4-1）-----------------------------------------
@@ -1293,32 +2154,59 @@ class GraphRunner:
         def out_entry(name, bid, shape):
             outs[name] = (bid, tuple(shape))
 
-        x0_buf = alloc_s(n_half, "x0")             # x0 [B,half,F]（每层覆写）
-        maskh_buf = alloc_s(n_hid, "mask_hid")     # xmask_full [B,hid,F]
-        maskhf_buf = alloc_s(n_half, "mask_half")  # xmask_full [B,half,F]
-        h_buf = alloc_s(n_hid, "h")
-        cur_buf = alloc_s(n_hid, "cur")
-        acts_buf = alloc_s(n_hid, "acts")
-        xin_buf = alloc_s(n_2h, "xin")
-        rs_buf = alloc_s(n_2h, "rs")
-        m_buf = alloc_s(n_half, "m")
+        # ===== C 路线 路B：整链单图 =====
+        nodes = []
+        xmask1_buf = alloc_s(int(B * F), "xmask1")   # [B,1,F]
+        out_entry("xmask1", xmask1_buf, (B, 1, F))
+        M1 = (B, 1, F)
+        x_buf = alloc_s(n_hid, "x_in")
+        out_entry("x_in", x_buf, (B, hid, F))
         if gin:
             g_buf = alloc_s(int(B * gin), "g")
             gc_buf = alloc_s(int(B * 2 * hid * 3), "g_cond")
+            out_entry("g_cond", gc_buf, (B, 2 * hid * 3, 1))
+
+        def c2d(x_ref, wname, bname, cin, cout, K, pad, out_buf, L=F):
+            nodes.append((2, x_ref, wslots[wname], wslots[bname], 0,
+                          (B, cin, L, cout, K, 1, pad, pad, 1, out_buf, 0)))
+
+        def bmul(a_ref, b_ref, ash, bsh, out_buf):
+            nodes.append((51, a_ref, b_ref, 0, 0,
+                          (3, ash[0], ash[1], ash[2], 0,
+                           bsh[0], bsh[1], bsh[2], 0, out_buf, 0)))
+
+        def badd(a_ref, b_ref, ash, bsh, out_buf):
+            nodes.append((50, a_ref, b_ref, 0, 0,
+                          (3, ash[0], ash[1], ash[2], 0,
+                           bsh[0], bsh[1], bsh[2], 0, out_buf, 0)))
+
+        def slc(src, axis, start, ishape, out_len, out_buf):
+            nodes.append((53, src, 0, 0, 0,
+                          (3, axis, start, ishape[0], ishape[1], ishape[2], 0,
+                           out_len, 0, out_buf, 0)))
+
+        def act(src, mode, out_buf, n):
+            nodes.append((39, src, 0, out_buf, 0,
+                          (n, mode, 0, 0, 0, 0, 0, 0, 0, 0, 0)))
+
+        def cat(a_ref, b_ref, ash, bsh, axis, out_buf):
+            nodes.append((58, a_ref, b_ref, 0, 0,
+                          (3, axis, ash[0], ash[1], ash[2], 0,
+                           bsh[0], bsh[1], bsh[2], 0, out_buf)))
+
+        def flp(src, axis, shape, out_buf):
+            nodes.append((59, src, 0, 0, 0,
+                          (3, axis, shape[0], shape[1], shape[2], 0, 0, 0, 0,
+                           out_buf, 0)))
+
+        # -- 权重槽 --
         for j, layer in enumerate(block.layers):
-            idx = j * 2                              # 0, 2, 4, 6
+            idx = j * 2
             wn = layer.wn
-            pre_w = np.asarray(layer.pre_w)
-            post_w = np.asarray(layer.post_w)
-            K_pre = int(pre_w.shape[2])
-            pad_pre = (K_pre - 1) // 2
-            K_post = int(post_w.shape[2])
-            pad_post = (K_post - 1) // 2
-            Ci_pre = int(pre_w.shape[1])
-            alloc_w(int(pre_w.size), f"l{idx}.pre_w")
-            alloc_w(int(layer.pre_b.size), f"l{idx}.pre_b")
-            alloc_w(int(post_w.size), f"l{idx}.post_w")
-            alloc_w(int(layer.post_b.size), f"l{idx}.post_b")
+            alloc_w(int(np.asarray(layer.pre_w).size), f"l{idx}.pre_w")
+            alloc_w(int(np.asarray(layer.pre_b).size), f"l{idx}.pre_b")
+            alloc_w(int(np.asarray(layer.post_w).size), f"l{idx}.post_w")
+            alloc_w(int(np.asarray(layer.post_b).size), f"l{idx}.post_b")
             if gin:
                 alloc_w(int(wn.cond_w.size), f"l{idx}.cond_w")
                 alloc_w(int(wn.cond_b.size), f"l{idx}.cond_b")
@@ -1328,47 +2216,141 @@ class GraphRunner:
                 alloc_w(int(wn.rs_w[i].size), f"l{idx}.rs.{i}.w")
                 alloc_w(int(wn.rs_b[i].size), f"l{idx}.rs.{i}.b")
 
-            ghs[f"l{idx}.pre"] = self.build([
-                (2, x0_buf, wslots[f"l{idx}.pre_w"], wslots[f"l{idx}.pre_b"],
-                 0, (B, Ci_pre, F, hid, K_pre, 1, pad_pre, pad_pre, 1,
-                     h_buf, 0)),
-                (4, h_buf, maskh_buf, h_buf, 0, (n_hid,) + (0,) * 10),
-            ])
-            out_entry(f"l{idx}.h0", h_buf, (B, hid, F))
+        for j, layer in enumerate(block.layers):
+            idx = j * 2
+            wn = layer.wn
+            pre_w = np.asarray(layer.pre_w)
+            post_w = np.asarray(layer.post_w)
+            K_pre = int(pre_w.shape[2]); pad_pre = (K_pre - 1) // 2
+            K_post = int(post_w.shape[2]); pad_post = (K_post - 1) // 2
+            Ci_pre = int(pre_w.shape[1])
+            # slice x0/x1
+            if j == 0:
+                src = x_buf
+                out_entry("x_in", x_buf, (B, hid, F))
+            else:
+                src = x_buf
+            x0_buf = alloc_s(n_half, f"l{idx}.x0")
+            slc(src, 1, 0, (B, hid, F), half, x0_buf)
+            out_entry(f"l{idx}.x0", x0_buf, (B, half, F))
+            x1_buf = alloc_s(n_half, f"l{idx}.x1")
+            slc(src, 1, half, (B, hid, F), half, x1_buf)
+            out_entry(f"l{idx}.x1", x1_buf, (B, half, F))
+            # pre conv + mask
+            h0_buf = alloc_s(n_hid, f"l{idx}.h0")
+            c2d(x0_buf, f"l{idx}.pre_w", f"l{idx}.pre_b", Ci_pre, hid, K_pre,
+                pad_pre, h0_buf)
+            out_entry(f"l{idx}.h0", h0_buf, (B, hid, F))
+            h_buf = alloc_s(n_hid, f"l{idx}.h")
+            bmul(h0_buf, xmask1_buf, (B, hid, F), M1, h_buf)
             out_entry(f"l{idx}.h", h_buf, (B, hid, F))
             if gin:
-                ghs[f"l{idx}.cond"] = self.build([
-                    (2, g_buf, wslots[f"l{idx}.cond_w"],
-                     wslots[f"l{idx}.cond_b"], 0,
-                     (B, gin, 1, 2 * hid * wn.n_layers, 1, 1, 0, 0, 1,
-                      gc_buf, 0))])
+                c2d(g_buf, f"l{idx}.cond_w", f"l{idx}.cond_b", gin,
+                    2 * hid * wn.n_layers, 1, 0, gc_buf, L=1)
                 out_entry(f"l{idx}.g_cond", gc_buf,
                           (B, 2 * hid * wn.n_layers, 1))
+            # WN 链
+            cur = h_buf
+            out_acc = None
             for i in range(wn.n_layers):
-                Kw = int(wn.in_w[i].shape[2])
-                pw = (Kw - 1) // 2
-                ghs[f"l{idx}.in.{i}"] = self.build([
-                    (2, cur_buf, wslots[f"l{idx}.in.{i}.w"],
-                     wslots[f"l{idx}.in.{i}.b"], 0,
-                     (B, hid, F, 2 * hid, Kw, 1, pw, pw, 1, xin_buf, 0))])
-                out_entry(f"l{idx}.in.{i}", xin_buf, (B, 2 * hid, F))
-                Kr = int(wn.rs_w[i].shape[2])
-                pr = (Kr - 1) // 2
-                Co_rs = int(wn.rs_w[i].shape[0])  # 末层=hid，其余=2*hid
-                ghs[f"l{idx}.rs.{i}"] = self.build([
-                    (2, acts_buf, wslots[f"l{idx}.rs.{i}.w"],
-                     wslots[f"l{idx}.rs.{i}.b"], 0,
-                     (B, hid, F, Co_rs, Kr, 1, pr, pr, 1, rs_buf, 0))])
-                out_entry(f"l{idx}.rs.{i}", rs_buf, (B, Co_rs, F))
-            ghs[f"l{idx}.post"] = self.build([
-                (2, h_buf, wslots[f"l{idx}.post_w"], wslots[f"l{idx}.post_b"],
-                 0, (B, hid, F, half, K_post, 1, pad_post, pad_post, 1,
-                     m_buf, 0)),
-                (4, m_buf, maskhf_buf, m_buf, 0, (n_half,) + (0,) * 10),
-            ])
-            out_entry(f"l{idx}.m0", m_buf, (B, half, F))
-            out_entry(f"l{idx}.m", m_buf, (B, half, F))
+                Kw = int(wn.in_w[i].shape[2]); pw = (Kw - 1) // 2
+                xin = alloc_s(n_2h, f"l{idx}.xin.{i}")
+                c2d(cur, f"l{idx}.in.{i}.w", f"l{idx}.in.{i}.b", hid,
+                    2 * hid, Kw, pw, xin)
+                out_entry(f"l{idx}.xin.{i}", xin, (B, 2 * hid, F))
+                if gin:
+                    off = i * 2 * hid
+                    gl = alloc_s(int(B * 2 * hid), f"l{idx}.gl.{i}")
+                    slc(gc_buf, 1, off, (B, 2 * hid * wn.n_layers, 1),
+                        2 * hid, gl)
+                    out_entry(f"l{idx}.gl.{i}", gl, (B, 2 * hid, 1))
+                    actsin = alloc_s(n_2h, f"l{idx}.actsin.{i}")
+                    badd(xin, gl, (B, 2 * hid, F), (B, 2 * hid, 1), actsin)
+                else:
+                    actsin = xin
+                out_entry(f"l{idx}.actsin.{i}", actsin, (B, 2 * hid, F))
+                slt = alloc_s(n_hid, f"l{idx}.slt.{i}")
+                slc(actsin, 1, 0, (B, 2 * hid, F), hid, slt)
+                out_entry(f"l{idx}.slt.{i}", slt, (B, hid, F))
+                t = alloc_s(n_hid, f"l{idx}.tanh.{i}")
+                act(slt, 1, t, B * hid * F)
+                out_entry(f"l{idx}.tanh.{i}", t, (B, hid, F))
+                sls = alloc_s(n_hid, f"l{idx}.sls.{i}")
+                slc(actsin, 1, hid, (B, 2 * hid, F), hid, sls)
+                out_entry(f"l{idx}.sls.{i}", sls, (B, hid, F))
+                s = alloc_s(n_hid, f"l{idx}.sig.{i}")
+                act(sls, 0, s, B * hid * F)
+                out_entry(f"l{idx}.sig.{i}", s, (B, hid, F))
+                acts = alloc_s(n_hid, f"l{idx}.acts.{i}")
+                bmul(t, s, (B, hid, F), (B, hid, F), acts)
+                out_entry(f"l{idx}.acts.{i}", acts, (B, hid, F))
+                Kr = int(wn.rs_w[i].shape[2]); pr = (Kr - 1) // 2
+                Co_rs = int(wn.rs_w[i].shape[0])
+                rs = alloc_s(int(B * Co_rs * F), f"l{idx}.rs.{i}")
+                c2d(acts, f"l{idx}.rs.{i}.w", f"l{idx}.rs.{i}.b", hid, Co_rs,
+                    Kr, pr, rs)
+                out_entry(f"l{idx}.rs.{i}", rs, (B, Co_rs, F))
+                if i < wn.n_layers - 1:
+                    res = alloc_s(n_hid, f"l{idx}.res.{i}")
+                    slc(rs, 1, 0, (B, Co_rs, F), hid, res)
+                    out_entry(f"l{idx}.res.{i}", res, (B, hid, F))
+                    curadd = alloc_s(n_hid, f"l{idx}.curadd.{i}")
+                    badd(cur, res, (B, hid, F), (B, hid, F), curadd)
+                    out_entry(f"l{idx}.curadd.{i}", curadd, (B, hid, F))
+                    curn = alloc_s(n_hid, f"l{idx}.cur.{i + 1}")
+                    bmul(curadd, xmask1_buf, (B, hid, F), M1, curn)
+                    out_entry(f"l{idx}.cur.{i + 1}", curn, (B, hid, F))
+                    skip = alloc_s(n_hid, f"l{idx}.skip.{i}")
+                    slc(rs, 1, hid, (B, Co_rs, F), hid, skip)
+                    out_entry(f"l{idx}.skip.{i}", skip, (B, hid, F))
+                    if out_acc is None:
+                        out_acc = skip
+                    else:
+                        oa = alloc_s(n_hid, f"l{idx}.outacc.{i}")
+                        badd(out_acc, skip, (B, hid, F), (B, hid, F), oa)
+                        out_entry(f"l{idx}.outacc.{i}", oa, (B, hid, F))
+                        out_acc = oa
+                    cur = curn
+                else:
+                    if out_acc is None:
+                        out_acc = rs
+                    else:
+                        oa = alloc_s(n_hid, f"l{idx}.outacc.{i}")
+                        badd(out_acc, rs, (B, hid, F), (B, hid, F), oa)
+                        out_entry(f"l{idx}.outacc.{i}", oa, (B, hid, F))
+                        out_acc = oa
+            hout = alloc_s(n_hid, f"l{idx}.hout")
+            bmul(out_acc, xmask1_buf, (B, hid, F), M1, hout)
+            out_entry(f"l{idx}.hout", hout, (B, hid, F))
+            # post conv + mask
+            m0 = alloc_s(n_half, f"l{idx}.m0")
+            c2d(hout, f"l{idx}.post_w", f"l{idx}.post_b", hid, half, K_post,
+                pad_post, m0)
+            out_entry(f"l{idx}.m0", m0, (B, half, F))
+            m = alloc_s(n_half, f"l{idx}.m")
+            bmul(m0, xmask1_buf, (B, half, F), M1, m)
+            out_entry(f"l{idx}.m", m, (B, half, F))
+            # x1' = (m + x1) * xmask  → mean_only exp(logs)=1
+            x1a = alloc_s(n_half, f"l{idx}.x1a")
+            badd(m, x1_buf, (B, half, F), (B, half, F), x1a)
+            out_entry(f"l{idx}.x1a", x1a, (B, half, F))
+            x1n = alloc_s(n_half, f"l{idx}.x1n")
+            bmul(x1a, xmask1_buf, (B, half, F), M1, x1n)
+            out_entry(f"l{idx}.x1n", x1n, (B, half, F))
+            # concat [x0, x1n] → xc
+            xc = alloc_s(n_hid, f"l{idx}.xc")
+            cat(x0_buf, x1n, (B, half, F), (B, half, F), 1, xc)
+            out_entry(f"l{idx}.xc", xc, (B, hid, F))
+            # flip axis=1
+            xf = alloc_s(n_hid, f"l{idx}.xf")
+            flp(xc, 1, (B, hid, F), xf)
+            out_entry(f"l{idx}.xf", xf, (B, hid, F))
+            # 下一层输入
+            x_buf = xf
+            out_entry(f"l{idx}.xout", xf, (B, hid, F))
 
+        out_entry("y", x_buf, (B, hid, F))
+        ghs["main"] = self.build(nodes)
         return EncGraph(self, ("flow", B, F), ghs, slots, wslots, outs)
 
     # -- dec 生成器整链图（T3-c）-----------------------------------------
@@ -1556,6 +2538,222 @@ class GraphRunner:
         return DecGraph(self, None, gh, in_z, in_cond, in_har, wslots, outs,
                         one_third)
 
+    def _build_dec_bwd(self, dec, cfg, B, Tf, har_L, fwd_graph):
+        """dec 反向整链图（C 路线 P4）。
+
+        只图化"能 bit-exact 的大张量梯度"：
+          - conv1d gx          = op24（基线已用，f32 bit-exact）
+          - convT(ups) gx      = op47 mode0（累加序已对齐 op2 conv1d，实测
+            maxdiff=0.0）
+          - leaky_bwd = op22；add/copy = op3/op7；÷3 = op32 mul_const
+        convT(ups) 的 gw/gb **留 host**（小张量，接线层 numpy，与基线一致）；
+        out 暴露每层 convT 的 go 槽（g_up.{i}）。
+        conv_post 无 bias（不产 gb）。消费 fwd_graph.outs 激活槽（就地覆写后
+        符号判据等价，同 _build_s_bwd）。
+
+        返回 (bwd_nodes, go_buf, out)。go_buf = g_y_pre [B,1,L4]（调用方
+        set_input）。out：g_z / g_cond / g_har + 各段 gx/gw/gb + convT go。
+        """
+        LRELU01 = 0x3DCCCCCD
+        LRELU001 = 0x3C23D70A
+        nodes = []
+        out = {}
+        n_ups = dec.n_ups
+        chs = [512]
+        Ls = [Tf]
+        for i in range(n_ups):
+            uw = np.asarray(dec.ups_w[i]); k = int(uw.shape[2])
+            s = int(cfg.upsample_rates[i]); pad = (k - s) // 2
+            ch_out = int(uw.shape[1])
+            L_out = (Ls[-1] - 1) * s - 2 * pad + (k - 1) + 1
+            chs.append(ch_out); Ls.append(L_out)
+        har_c = int(np.asarray(dec.noise_w[0]).shape[1])
+        fo = fwd_graph.outs
+        ws = fwd_graph.wslots
+
+        def fb(nm):
+            return fo[nm][0]
+
+        _zero_bufs = []   # (buf, n)：每步 bwd run 前须重置为 0（累加器）
+        fwd_graph.bwd_zero_bufs = _zero_bufs
+
+        def zero(n):
+            b = self.alloc(int(n))
+            self.set_input(np.zeros(int(n), np.float32), b)
+            _zero_bufs.append((b, int(n)))
+            return b
+
+        def c1bwd(x_ref, w_id, go_ref, co, ci, L, K, s, p, dil, tag):
+            """conv1d bwd op24/25/26（groups=1）。返回 gx；gw/gb 存 out[tag.*]。"""
+            gx = self.alloc(B * ci * L)
+            gw = self.alloc(co * ci * K)
+            gb = self.alloc(co)
+            for op, ob in ((24, gx), (25, gw), (26, gb)):
+                nodes.append((op, x_ref, w_id, go_ref, 0,
+                              (B, ci, ci, L, co, K, s, p, p, ob, dil)))
+            out[tag + ".gx"] = gx
+            out[tag + ".gw"] = gw
+            out[tag + ".gb"] = gb
+            return gx
+
+        def leaky_bwd(go_ref, x_ref, slope_bits, n):
+            g = self.alloc(int(n))
+            nodes.append((22, go_ref, x_ref, g, 0,
+                          (int(n), slope_bits) + (0,) * 9))
+            return g
+
+        # ---- conv_post bwd（x=xm_lr [B,c4,L4]，w=post_w，无 bias，k3s1p3）----
+        c4, L4 = chs[-1], Ls[-1]
+        go_buf = self.alloc(int(B * 1 * L4))
+        kp = int(np.asarray(dec.conv_post_w).shape[2])
+        c1bwd(fb("xm_lr"), ws["post_w"], go_buf, 1, c4, L4, kp, 1, 3, 1, "post")
+        # ---- leaky(0.01) bwd：xm_lr = leaky(xm_last)（x 槽即 post，符号等价）----
+        g_xm = leaky_bwd(out["post.gx"], fb("xm_lr"), LRELU001, B * c4 * L4)
+
+        # ---- noise conv gx 累加器 ----
+        g_har = zero(int(B * har_c * har_L))
+        # ---- conv_pre+cond 的 x0 梯度累加器（ups 0 的 copy 目标）----
+        g_x0 = zero(int(B * 512 * Tf))
+
+        # ---- ups 反向（i = n_ups-1 .. 0）----
+        # g_cur = 本 ups 的输入梯度（dL/dxm_i）；每层结束由 copy bwd 重写为
+        # 上一层的输入梯度（g_lx），而非累加——否则上层 g_cur 会串入下层。
+        g_cur = g_xm
+        for i in range(n_ups - 1, -1, -1):
+            ci, Li, co, Lo = chs[i], Ls[i], chs[i + 1], Ls[i + 1]
+            nco = int(B * co * Lo)
+            # g_cur = grad(xm_i)（本 ups 输入梯度）
+            out[f"g_xm.{i}"] = g_cur
+            # ÷3 bwd：xm = t2a * (1/3) → grad(t2a)=grad(t2)=grad(t1a)=grad(t1)
+            #      = grad(t2a)（t2a=t2+rb2、t2=t1a、t1a=t1+rb1、t1=rb0 全部透传）
+            g_t2 = self.alloc(nco)
+            nodes.append((7, g_t2, g_cur, 0, 0, (nco,) + (0,) * 10))
+            nodes.append((32, g_t2, 0, 0, 0,
+                          (nco, _f32_bits(1.0 / 3.0)) + (0,) * 9))
+            out[f"g_t2a.{i}"] = g_t2   # grad(t2a/t2/t1a/t1/rb_j_out)
+            # 3×ResBlock bwd：每个 rb 的输入梯度 g_a0，累加进 g_up_a。
+            # 累加顺序 = tape.backward 逆序 merge（rb2 起、依次 += rb1、+= rb0，
+            # 即 (go2+go1)+go0），与 baseline 逐位一致（T3-c 边界）。
+            rb_a_grads = []
+            for j in range(3):
+                r = i * 3 + j
+                rb = dec.resblocks[r]
+                g_a_next = self.alloc(nco)
+                nodes.append((7, g_a_next, g_t2, 0, 0, (nco,) + (0,) * 10))
+                # 每 jj 的显式梯度出口（供接线层查表，见 _forward_graph_bwd）
+                #   add_go_jj  = grad(a_{jj+1})（残差支，= add 的 go）
+                #   in_grad_jj = grad(a_jj)（累加后，= copy 与 add 两支之和）
+                for jj in range(2, -1, -1):
+                    out[f"rb.{r}.{jj}.add_go"] = g_a_next
+                    d = (1, 3, 5)[jj]
+                    c1w = np.asarray(rb.c1_w[jj]); c2w = np.asarray(rb.c2_w[jj])
+                    k_r = int(c1w.shape[2])
+                    pad1 = (k_r * d - d) // 2
+                    pad2 = (k_r - 1) // 2
+                    # conv2 bwd：x=c1_lr，go=g_a_next → g_c1_lr。
+                    # 权重用 fwd 图已上传的 deweighted 槽 ws[...]（非 raw w_v）。
+                    gx_c2 = c1bwd(fb(f"rb.{r}.c1_lr.{jj}"),
+                                  ws[f"rb.{r}.{jj}.c2w"], g_a_next,
+                                  co, co, Lo, k_r, 1, pad2, 1,
+                                  f"rb.{r}.{jj}.c2")
+                    # leaky bwd：c1_lr = leaky(snap) → g_snap
+                    g_c1 = leaky_bwd(gx_c2, fb(f"rb.{r}.snap.{jj}"),
+                                     LRELU01, nco)
+                    # conv1 bwd：x=lx_lr，go=g_c1 → g_lx_lr
+                    gx_c1 = c1bwd(fb(f"rb.{r}.lx_lr.{jj}"),
+                                  ws[f"rb.{r}.{jj}.c1w"], g_c1,
+                                  co, co, Lo, k_r, 1, pad1, d,
+                                  f"rb.{r}.{jj}.c1")
+                    # 中间梯度出口（供接线层按 fwd op 名查表；与 tape 逐 op
+                    # bp 的 id 累加语义严格对应）：
+                    out[f"rb.{r}.{jj}.g_c2_a"] = g_a_next  # grad(c2_a)=add go
+                    out[f"rb.{r}.{jj}.g_c2"] = g_a_next    # grad(c2)=conv2 go
+                    out[f"rb.{r}.{jj}.g_c1_lr"] = gx_c2    # grad(c1_lr)=conv2 gx
+                    out[f"rb.{r}.{jj}.g_snap"] = g_c1      # grad(snap)=leaky2 go
+                    out[f"rb.{r}.{jj}.g_c1"] = g_c1        # grad(c1)=leaky2 in-grad
+                    out[f"rb.{r}.{jj}.g_lx_lr"] = gx_c1    # grad(lx_lr)=conv1 gx
+                    # deweight（w_v/w_g 梯度）由接线层 host 完成（复用
+                    # _deweight_bp，RVC_TRAIN_BWD_F64 门控）——图内不再算。
+                    # leaky bwd：lx_lr = leaky(lx) → g_lx（grad lx = conv1 in-grad）
+                    g_lx = leaky_bwd(gx_c1, fb(f"rb.{r}.lx.{jj}"),
+                                     LRELU01, nco)
+                    out[f"rb.{r}.{jj}.g_lx"] = g_lx        # grad(lx)
+                    out[f"rb.{r}.{jj}.g_cur"] = g_lx       # grad(cur_ref)=copy in-grad
+                    # g_a[jj] = g_a[jj+1]（残差） + g_lx（c2 路径）
+                    g_a_jj = self.alloc(nco)
+                    nodes.append((7, g_a_jj, g_a_next, 0, 0, (nco,) + (0,) * 10))
+                    nodes.append((3, g_a_jj, g_lx, 0, 0, (nco,) + (0,) * 10))
+                    out[f"rb.{r}.{jj}.in_grad"] = g_a_jj
+                    g_a_next = g_a_jj
+                # g_a_next = g_a[0] = rb 输入梯度 → 收集（逆序 merge）
+                rb_a_grads.append(g_a_next)
+            # 逆序 merge：g_up_a = rb2_grad; += rb1_grad; += rb0_grad
+            g_up_a = self.alloc(nco)
+            nodes.append((7, g_up_a, rb_a_grads[2], 0, 0, (nco,) + (0,) * 10))
+            for j in (1, 0):
+                nodes.append((3, g_up_a, rb_a_grads[j], 0, 0,
+                              (nco,) + (0,) * 10))
+            out[f"g_up_a.{i}"] = g_up_a
+            # add bwd：up_a = up + ns → g_up = g_ns = g_up_a
+            g_up = self.alloc(nco)
+            nodes.append((7, g_up, g_up_a, 0, 0, (nco,) + (0,) * 10))
+            g_ns = self.alloc(nco)
+            nodes.append((7, g_ns, g_up_a, 0, 0, (nco,) + (0,) * 10))
+            out[f"g_up.{i}"] = g_up     # convT go（host gw 用）
+            out[f"g_ns.{i}"] = g_ns     # noise conv go
+            # convT bwd：x=lx_lr [B,ci,Li]，w=up.{i}.w → gx via op47 mode0
+            uw = np.asarray(dec.ups_w[i]); k = int(uw.shape[2])
+            s = int(cfg.upsample_rates[i]); pad = (k - s) // 2
+            # ups convT gx：用 op2 conv1d 表达（convT 反向 x 梯度 =
+            # conv1d(go, w, stride, pad)）——与基线 J22 路径**同一 kernel**，
+            # 保证 bit-exact（op47 的累加序无法匹配 op2 tiled GEMM 的大
+            # stride 形状）。
+            # op2 参数：a=x(g_up) b=w(up_w) c=bias(0)；
+            #   p0=B p1=C_in(=co) p2=L(=Lo) p3=C_out(=ci) p4=K p5=stride
+            #   p6=pad_l p7=pad_r p8=dil p9=out
+            gx_up = self.alloc(int(B * ci * Li))
+            nodes.append((2, g_up, ws[f"up.{i}.w"], 0, 0,
+                          (B, co, Lo, ci, k, s, pad, pad, 1, gx_up, 0)))
+            out[f"up.{i}.gx"] = gx_up
+            # ups convT gw/gb：基线走 numpy（einsum/sum），小张量；接线层
+            # 用 out["g_up.{i}"]（convT 的 go）在 host 计算，保持 bit-exact。
+            # 梯度沿 lx_lr（convT 输入）与 lx（leaky 输入）——供接线层查表。
+            out[f"g_lx_lr.{i}"] = g_up
+            # leaky(0.1) bwd：lx_lr = leaky(lx)；x=lx → g_lx
+            g_lx = leaky_bwd(gx_up, fb(f"lx.{i}"), LRELU01, int(B * ci * Li))
+            out[f"g_lx.{i}"] = g_lx
+            # copy bwd：lx = copy(cur_in) → g_cur 重写为上一层输入梯度。
+            # cur_in = xm_{i-1}（i>0）或 x0（i=0）；下一轮 ÷3 消费 g_cur。
+            if i > 0:
+                g_cur = g_lx
+            else:
+                nodes.append((3, g_x0, g_lx, 0, 0, (int(B * ci * Li),) + (0,) * 10))
+            # noise conv bwd：x=in_har，w=ns.{i}.w → gx 累加进 g_har + gw/gb
+            nw = np.asarray(dec.noise_w[i]); k_n = int(nw.shape[2])
+            s_n = int(cfg.noise_strides[i]); pad_n = s_n // 2
+            gx_ns = c1bwd(fwd_graph.in_har, ws[f"ns.{i}.w"], g_ns,
+                          co, har_c, har_L, k_n, s_n, pad_n, 1, f"ns.{i}")
+            nodes.append((3, g_har, gx_ns, 0, 0,
+                          (int(B * har_c * har_L),) + (0,) * 10))
+
+        # ---- conv_pre + cond bwd（x0 = conv_pre(z) + cond_t）----
+        out["g_xm_lr"] = g_xm
+        out["g_x0"] = g_x0
+        out["g_cond_t"] = g_x0
+        # conv_pre bwd：x0 = conv1d(z, pre_w, pre_b)，k7s1p3；grad(z)/grad(pre_w)/
+        # grad(pre_b)（go=g_x0）。
+        c1bwd(fwd_graph.in_z, ws["pre_w"], g_x0, 512, 192, Tf, 7, 1, 3, 1,
+              "pre")
+        # cond conv bwd（cond_t=conv1d(g,cond_w,cond_b) [B,512,1]）：
+        # g_cond_t = g_x0 是 cond_full [B,512,Tf] 的梯度，先经接线层对 Tf
+        # 归约成 [B,512,1] 的 gct，再喂 in_g 槽走 op24/25/26（与基线
+        # _be.conv1d_backward 同 kernel，bit-exact）。
+        # cond conv 梯度由接线层 host 完成（见 _forward_graph_bwd._cond_bp；
+        # 图内归约不便表达）——此处仅暴露 g_cond_t = g_x0。
+        out["g_har"] = g_har
+        return (nodes, go_buf, out)
+
+
     def release_all(self) -> None:
         """释放全部缓存图与槽位（训练末调用；幂等）。"""
         for pair in self._disc_cache.values():
@@ -1611,6 +2809,8 @@ _ADAMW_OP_SUB = 34
 _ADAMW_OP_ADD_CONST = 35
 _ADAMW_OP_MUL_BUF_SCALAR = 36
 _ADAMW_OP_RCP = 37
+_ADAMW_OP_DIV_BUF_SCALAR = 43   # a /= b[0]（AdamW bit-exact denom 除）
+_ADAMW_OP_DIV_INPLACE = 44      # a /= b（AdamW bit-exact 最终除）
 _OP_MUL = 4
 # 引擎描述符池上限 8192 dispatches（engine.zig L594）：每图最多 ~400 参数
 # （400×17=6800 节点 <8192 保险）

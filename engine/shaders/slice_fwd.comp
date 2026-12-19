@@ -1,0 +1,46 @@
+// Slice forward along ONE axis: out = src[..., start:stop, ...].
+// Pure gather/copy — bit-exact. One thread per output element.
+//   in_shape[ndim]; axis; start; out_len = stop-start.
+//   out_shape[i] = in_shape[i] except axis -> out_len.
+//
+// Push: ndim, axis, start, in_shape[4], out_len (8 u32) + total_out.
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BS { float src[]; };
+layout(set = 0, binding = 1) buffer BO { float dst[]; };
+
+layout(push_constant) uniform PC {
+    uint ndim;
+    uint axis;
+    uint start;
+    uint in_shape[4];
+    uint out_len;
+    uint total;
+} pc;
+
+void main() {
+    const uint gid = gl_GlobalInvocationID.x;
+    if (gid >= pc.total) return;
+    uint oshape[4];
+    for (uint i = 0u; i < pc.ndim; ++i) {
+        oshape[i] = (i == pc.axis) ? pc.out_len : pc.in_shape[i];
+    }
+    uint multi[4];
+    uint rem = gid;
+    for (int i = int(pc.ndim) - 1; i >= 0; --i) {
+        const uint iu = uint(i);
+        multi[iu] = rem % oshape[iu];
+        rem /= oshape[iu];
+    }
+    uint off = 0u;
+    uint stride = 1u;
+    for (int i = int(pc.ndim) - 1; i >= 0; --i) {
+        const uint iu = uint(i);
+        const uint coord = (iu == pc.axis) ? (multi[iu] + pc.start) : multi[iu];
+        off += coord * stride;
+        stride *= pc.in_shape[iu];
+    }
+    dst[gid] = src[off];
+}

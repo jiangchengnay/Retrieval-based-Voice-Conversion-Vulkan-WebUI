@@ -471,6 +471,66 @@ pub export fn rvc_conv_t2d(
         @intCast(opad_w),
         @intCast(h_out),
         @intCast(w_out),
+        false,
+    ) catch |e| {
+        setErrorName(e);
+        return -1;
+    };
+    return 0;
+}
+
+/// P12：conv_t2d 的「权重预转置」变体。参数与 `rvc_conv_t2d` 完全一致，
+/// 唯一区别是 w 必须是 [C_in*KH*KW, C_out] 连续布局（gk' 行主序，gk' =
+/// kh*(KW*C_in)+kw*C_in+ci）。归约顺序不变 → 输出与默认布局逐位一致，
+/// 只换 W tile 的 gather 寻址（默认布局下相邻 ci 相隔 C_out*KH*KW 个
+/// float，散读放大；转置后相邻 co 连续）。
+pub export fn rvc_conv_t2d_wt(
+    h: i64,
+    x: i64,
+    w: i64,
+    out: i64,
+    B: i64,
+    c_in: i64,
+    oh: i64,
+    ow: i64,
+    c_out: i64,
+    kh: i64,
+    kw: i64,
+    sh: i64,
+    sw: i64,
+    ph: i64,
+    pw: i64,
+    opad_h: i64,
+    opad_w: i64,
+    h_out: i64,
+    w_out: i64,
+) i32 {
+    const eng = engineFromHandle(h) orelse return handleErr();
+    if (B < 0 or c_in < 0 or oh < 0 or ow < 0 or c_out < 0 or kh < 0 or kw < 0 or sh < 0 or sw < 0 or ph < 0 or pw < 0 or opad_h < 0 or opad_w < 0 or h_out < 0 or w_out < 0)
+        return -1;
+    eng.mutex.lock();
+    defer eng.mutex.unlock();
+    eng.convTranspose2d(
+        @intCast(x),
+        @intCast(w),
+        0, // gx 路径无 bias
+        @intCast(out),
+        @intCast(B),
+        @intCast(c_in),
+        @intCast(oh),
+        @intCast(ow),
+        @intCast(c_out),
+        @intCast(kh),
+        @intCast(kw),
+        @intCast(sh),
+        @intCast(sw),
+        @intCast(ph),
+        @intCast(pw),
+        @intCast(opad_h),
+        @intCast(opad_w),
+        @intCast(h_out),
+        @intCast(w_out),
+        true,
     ) catch |e| {
         setErrorName(e);
         return -1;
@@ -946,8 +1006,8 @@ pub export fn rvc_batch_add(
     p10: i64,
 ) i32 {
     const eng = engineFromHandle(h) orelse return handleErr();
-    if (op < 1 or op > 42) {
-        setErrorMsg("invalid batch op code (1..42: gating_bwd activation_bwd activation_fwd mul_bwd slice_bwd) matmul conv1d add_inplace mul_inplace conv_t1d leaky_relu copy softmax layer_norm gelu bias_add attn_qk attn_sv relu group_norm banded_attn_qk banded_attn_sv gating transpose transpose_b reduce_rows leaky_bwd conv1d_groups conv1d_groups_bwd_gx conv1d_groups_bwd_gw conv1d_groups_bwd_gb conv2d conv_t2d im2col_2d sqrt_inplace rcp_inplace div_const mul_const madd_const sub_inplace add_const mul_buf_scalar)");
+    if (op < 1 or op > 64) {
+        setErrorMsg("invalid batch op code (1..48: layer_norm_bwd softmax_bwd conv_t1d_bwd deweight_norm_bwd gating_bwd activation_bwd activation_fwd mul_bwd slice_bwd) matmul conv1d add_inplace mul_inplace conv_t1d leaky_relu copy softmax layer_norm gelu bias_add attn_qk attn_sv relu group_norm banded_attn_qk banded_attn_sv gating transpose transpose_b reduce_rows leaky_bwd conv1d_groups conv1d_groups_bwd_gx conv1d_groups_bwd_gw conv1d_groups_bwd_gb conv2d conv_t2d im2col_2d sqrt_inplace rcp_inplace div_const mul_const madd_const sub_inplace add_const mul_buf_scalar div_inplace div_buf_scalar embed matmul_batched_tb exp concat flip)");
         return -1;
     }
     eng.mutex.lock();
@@ -1058,6 +1118,45 @@ pub export fn rvc_graph_run(g: i64, async_: i32) i32 {
         setErrorName(e);
         return -1;
     };
+    return 0;
+}
+
+/// K-246: multi-graph batched submission. Begin once, append every graph's
+/// nodes (no per-graph commit), then a single commit. `async_` nonzero uses
+/// commit_async. This collapses N submit+fence round-trips into one.
+/// Returns 0 = ok, -1 on failure (batch discarded).
+pub export fn rvc_graph_run_multi(handles: [*]const i64, n: i64, async_: i32) i32 {
+    if (n <= 0) return 0;
+    const hs = handles[0..@as(usize, @intCast(n))];
+    // All graphs share one engine (training uses a single engine); derive it
+    // from the first handle.
+    const first = graphFromHandle(hs[0]) orelse return handleErr();
+    const eng = first.eng;
+    eng.mutex.lock();
+    defer eng.mutex.unlock();
+    eng.batchBegin();
+    for (hs) |h| {
+        const gr = graphFromHandle(h) orelse {
+            eng.batchDiscard();
+            return handleErr();
+        };
+        gr.addNodes() catch |e| {
+            eng.batchDiscard();
+            setErrorName(e);
+            return -1;
+        };
+    }
+    if (async_ != 0) {
+        eng.batchCommitAsync() catch |e| {
+            setErrorName(e);
+            return -1;
+        };
+    } else {
+        eng.batchCommit() catch |e| {
+            setErrorName(e);
+            return -1;
+        };
+    }
     return 0;
 }
 
@@ -1452,3 +1551,72 @@ pub export fn rvc_probe_extensions(h: i64, buf: [*]u8, buf_size: i64) i32 {
     _ = s;
     return 0;
 }
+
+/// 设备 compute grid 上限（按 VkPhysicalDeviceLimits）。
+/// 任意 out_* 传 null 则忽略。返回 0=ok，-1=无效句柄。
+pub export fn rvc_device_limits(
+    h: i64,
+    out_max_grid_x: ?*i64,
+    out_max_grid_y: ?*i64,
+    out_max_grid_z: ?*i64,
+    out_max_invocations: ?*i64,
+    out_max_shared_mem: ?*i64,
+) i32 {
+    const eng = engineFromHandle(h) orelse return handleErr();
+    if (out_max_grid_x) |p| p.* = @intCast(eng.maxGridCountX());
+    if (out_max_grid_y) |p| p.* = @intCast(eng.maxGridCountY());
+    if (out_max_grid_z) |p| p.* = @intCast(eng.maxGridCountZ());
+    if (out_max_invocations) |p| p.* = @intCast(eng.maxWorkgroupInvocations());
+    if (out_max_shared_mem) |p| p.* = @intCast(eng.maxSharedMemorySize());
+    return 0;
+}
+
+
+// ---------------------------------------------------------------------------
+// 2026-12-12 恢复补丁：K-332 fused AdamW 导出 + 设备 grid limits 导出
+// ---------------------------------------------------------------------------
+
+/// K-332: fused AdamW 单步（4 buffer + 10 个 u32 位模式 push）。
+/// 对应 runtime/train/train.py AdamW._fused_bufs 的调用约定。
+export fn rvc_batch_add_adamw_fused(
+    h: i64,
+    p: i64,
+    m: i64,
+    v: i64,
+    g: i64,
+    n: u32,
+    b1_bits: u32,
+    b2_bits: u32,
+    eps_bits: u32,
+    lr_bits: u32,
+    mhd_bits: u32,
+    vhd_bits: u32,
+    wd_f_bits: u32,
+    c1_bits: u32,
+    c2_bits: u32,
+) callconv(.C) i32 {
+    const eng = engineFromHandle(h) orelse return -1;
+    const b1 = @as(f32, @bitCast(b1_bits));
+    const b2 = @as(f32, @bitCast(b2_bits));
+    const eps = @as(f32, @bitCast(eps_bits));
+    const lr = @as(f32, @bitCast(lr_bits));
+    const mhd = @as(f32, @bitCast(mhd_bits));
+    const vhd = @as(f32, @bitCast(vhd_bits));
+    const wd_f = @as(f32, @bitCast(wd_f_bits));
+    const c1 = @as(f32, @bitCast(c1_bits));
+    const c2 = @as(f32, @bitCast(c2_bits));
+    // coef = lr * mhd / vhd（与 numpy 侧一致）；inv_b2c = 1/sqrt(1-b2^t) 的近似由调用方保证
+    // bit-exact 对齐 numpy 侧：coef = lr / mhat_denom（mn 未除 mhd）；
+    // inv_b2c = 1/sqrt(vhat_denom) 使 shader 内 d2 = sqrt(v/vhd)。
+    const coef = lr / mhd;
+    const inv_b2c = 1.0 / vhd;   // shader 内 d1 = vn*inv_b2c 后 sqrt ⇒ 需 1/vhd
+    eng.batchAddAdamWFused(
+        @bitCast(p), @bitCast(m), @bitCast(v), @bitCast(g), n,
+        wd_f, b1, b2, c1, c2, inv_b2c, eps, coef,
+    ) catch |err| {
+        setErrorName(err);
+        return -1;
+    };
+    return 0;
+}
+

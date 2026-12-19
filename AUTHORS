@@ -1,18 +1,12 @@
-# 贡献者
+Upstream RVC Project (MIT):
+  RVC-Project/Retrieval-based-Voice-Conversion-WebUI
+  (c) 2023 liujing04 and other contributors - see LICENSE
+  Real-time GUI / rtrvc.py / models / tools/cuda_graph.py preserved under LICENSE
 
-## 本仓库（RVC-Vulkan，de-CUDA 移植）
+RVC Realtime VST (MIT):
+  RVCRealtimeVST/ (c) 2026 RVC-BOSS - see RVCRealtimeVST/LICENSE.txt
 
-- RVC-Vulkan 移植与 Vulkan 引擎作者（见 git 提交历史）
-
-## 上游与第三方
-
-本仓库是以下项目的独立移植，其作者/贡献者同样应被致谢：
-
-- RVC-Project / Retrieval-based-Voice-Conversion-WebUI（MIT）
-  https://github.com/RVC-Project/Retrieval-based-Voice-Conversion-WebUI
-- ContentVec（MIT）  https://github.com/auspicious3000/contentvec
-- VITS（MIT）        https://github.com/jaywalnut310/vits
-- HiFi-GAN（MIT）    https://github.com/jik876/hifi-gan
-- RMVPE / FCPE 及其原始论文作者
-
-完整第三方许可清单见 `MIT协议暨相关引用库协议`。
+Vulkan ports and runtime (this repository):
+  - engine/ (Zig + GLSL) and runtime/ are independent re-implementations
+    aligned to the upstream algorithm semantics; not copies.
+  - See docs/参考/05-MIT合规说明.md

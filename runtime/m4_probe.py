@@ -96,6 +96,15 @@ _S: dict = {
     "c_commit_async_ms": [],
     "c_run_async_ms": [],    # C4 g.async_run（FFI 入队，应亚 ms）
     "c_total_async_ms": [],
+    # ---- 埋点 E：判别器 fwd 图 run（a26a §2.2 缺口，第二优先级 0.2）----
+    "e_fwd_sync_n": 0,
+    "e_fwd_set_sync_ms": [],   # fwd set_input 上传
+    "e_fwd_run_sync_ms": [],   # fwd graph_run（同步阻塞）
+    "e_fwd_async_n": 0,
+    "e_fwd_set_async_ms": [],
+    "e_fwd_run_async_ms": [],  # async_run 入队（应亚 ms）
+    "e_wait_all_n": 0,
+    "e_wait_all_ms": [],       # 9 图流水线的统一 wait（异步路径的等待落点）
     # ---- 埋点 D：步级 ----
     "d_steps": [],          # [{"step": n, "wall": s, "loss_total": x, "prof": {...}}]
     "d_loss": [],           # loss_total 序列（逐位相等自检）
@@ -264,6 +273,35 @@ def c_async(pre_ms: float, up_ms: float, commit_ms: float, run_ms: float,
 
 
 # ---------------------------------------------------------------------------
+# 埋点 E —— 判别器 fwd 图 run / wait_all（graph_runner.DiscGraph + vits_train）
+# ---------------------------------------------------------------------------
+def e_fwd_sync(set_ms: float, run_ms: float) -> None:
+    """同步 fwd：DiscGraph.run 的 set_input 与 graph_run 两段。"""
+    if not _on():
+        return
+    _S["e_fwd_sync_n"] += 1
+    _S["e_fwd_set_sync_ms"].append(set_ms)
+    _S["e_fwd_run_sync_ms"].append(run_ms)
+
+
+def e_fwd_async(set_ms: float, run_ms: float) -> None:
+    """异步 fwd：set_input 与 async_run 入队（入队应亚 ms，仅作对照）。"""
+    if not _on():
+        return
+    _S["e_fwd_async_n"] += 1
+    _S["e_fwd_set_async_ms"].append(set_ms)
+    _S["e_fwd_run_async_ms"].append(run_ms)
+
+
+def e_wait_all(ms: float) -> None:
+    """R-T3 wait_all 的 wall（异步路径真正的等待落在这里）。"""
+    if not _on():
+        return
+    _S["e_wait_all_n"] += 1
+    _S["e_wait_all_ms"].append(ms)
+
+
+# ---------------------------------------------------------------------------
 # 埋点 D —— 步级快照 / 落盘 / 汇总
 # ---------------------------------------------------------------------------
 def step_snapshot(step: int, wall_s: float, loss_total, prof: dict | None = None,
@@ -306,6 +344,16 @@ def step_snapshot(step: int, wall_s: float, loss_total, prof: dict | None = None
             "total_async": _stat(_S["c_total_async_ms"]),
         },
         "prof": prof or {},
+        "e": {
+            "fwd_sync_n": _S["e_fwd_sync_n"],
+            "fwd_async_n": _S["e_fwd_async_n"],
+            "wait_all_n": _S["e_wait_all_n"],
+            "fwd_set_sync": _stat(_S["e_fwd_set_sync_ms"]),
+            "fwd_run_sync": _stat(_S["e_fwd_run_sync_ms"]),
+            "fwd_set_async": _stat(_S["e_fwd_set_async_ms"]),
+            "fwd_run_async": _stat(_S["e_fwd_run_async_ms"]),
+            "wait_all": _stat(_S["e_wait_all_ms"]),
+        },
     }
     _S["d_steps"].append(rec)
     if loss_total is not None:
@@ -315,7 +363,9 @@ def step_snapshot(step: int, wall_s: float, loss_total, prof: dict | None = None
               "b4_outer_ms", "b_outer_wait_ms", "c_pre_sync_ms",
               "c_up_sync_ms", "c_commit_sync_ms", "c_run_sync_ms",
               "c_total_sync_ms", "c_pre_async_ms", "c_up_async_ms",
-              "c_commit_async_ms", "c_run_async_ms", "c_total_async_ms"):
+              "c_commit_async_ms", "c_run_async_ms", "c_total_async_ms",
+              "e_fwd_set_sync_ms", "e_fwd_run_sync_ms",
+              "e_fwd_set_async_ms", "e_fwd_run_async_ms", "e_wait_all_ms"):
         _S[k].clear()
     _S["a_phase"] = {}
     if dump:
@@ -426,6 +476,14 @@ def summarize(pair_loss: list | None = None) -> dict:
             d = b_from_steps.setdefault(key, {"n": 0, "sum": 0.0})
             d["n"] += int(v.get("n", 0))
             d["sum"] += float(v.get("sum", 0.0))
+    e_from_steps: dict = {}
+    for rec in _S["d_steps"]:
+        for key, v in (rec.get("e") or {}).items():
+            if not isinstance(v, dict):
+                continue
+            d = e_from_steps.setdefault(key, {"n": 0, "sum": 0.0})
+            d["n"] += int(v.get("n", 0))
+            d["sum"] += float(v.get("sum", 0.0))
     code, text = _verdict(a_stat, c_from_steps,
                           {"n_steps": len(_S["d_steps"])})
     ok, detail = invariant_ok()
@@ -446,6 +504,10 @@ def summarize(pair_loss: list | None = None) -> dict:
         },
         "table3_C": {"n_steps": len(_S["d_steps"]), "seg_sum": c_from_steps,
                      "live_stat": c_sum},
+        "table3_E": {"fwd_sync_n": _S["e_fwd_sync_n"],
+                     "fwd_async_n": _S["e_fwd_async_n"],
+                     "wait_all_n": _S["e_wait_all_n"],
+                     "seg_sum": e_from_steps},
         "table4_D": {
             "n_steps": len(_S["d_steps"]),
             "wall_sum": sum(walls), "wall_median": _median(walls[2:]) if len(walls) > 2 else _median(walls),
@@ -487,6 +549,7 @@ def dump_json(path: str | None = None, pair_loss: list | None = None) -> str:
           f"真提交={t1['a_released']} no_br={t1['a_no_br']} | "
           f"by_phase={t1['by_phase']}", flush=True)
     print(f"[M4-T3] {data['table3_C']['seg_sum']}", flush=True)
+    print(f"[M4-T3E] {data['table3_E']['seg_sum']}", flush=True)
     print(f"[M4] 不变式 {'OK' if data['invariant']['ok'] else 'BAD'}: "
           f"{data['invariant']['detail']}", flush=True)
     print(f"[M4] 判定 {data['verdict']['code']}: {data['verdict']['text']}",

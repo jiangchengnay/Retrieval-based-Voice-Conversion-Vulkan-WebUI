@@ -1,39 +1,60 @@
-# ==== 权重与数据（体积大，不提交）====
-assets/hubert_base/
-assets/rmvpe/
-assets/fcpe/
-assets/pretrained/
-assets/pretrained_v2/
-assets/weights/
-assets/indices/
-assets/pymss_weights/
-logs/
-.model-downloads/
+# ==== 权重与模型资产（体积大，不入库）====
+assets/
+*.pth
+*.pt
+*.index
+*.safetensors
+*.onnx
+*.bin
+models/*.pth
+models/*.index
 
-# ==== Python ====
+# ==== 训练工作区与用户数据 ====
+workspaces/
+输出/
+测试/
+大肥鱼1/
+甘城猫猫/
+dist/
+
+# ==== 缓存与构建产物 ====
 __pycache__/
 *.py[cod]
+.zig-cache/
+zig-out/
+.pytest_cache/
+node_modules/
 .venv/
 venv/
-_tmp_*/
-.tmp_*/
-*.egg-info/
 build/
+*.egg-info/
 
-# ==== 引擎构建产物（本地编译，不入库）====
-engine/.zig-cache/
-engine/zig-out/
-engine/zig-out-dev/
-rvc_core.cache
-
-# ==== 运行产物 ====
+# ==== 产物与临时文件 ====
+_diag/
+_recovery/
+_archive/
+outputs/
+results/
+handoffs/
+.plan-mode/
 *.npz
 *.npy
-*.pt
-*.pth
-*.index
-*.wav
-*.pkf
-/输出/
-/workspaces/
-/TEMP/
+*.pkl
+*.log
+*.zip
+*.dll
+*.exe
+*.bak
+*.bak_*
+*.broken_*
+.env
+.env.*
+rvc_bench/
+rvc_bench_results/
+rvc_bench*.zip
+rvc_core.cache
+
+# ==== 本地/系统 ====
+.DS_Store
+Thumbs.db
+desktop.ini

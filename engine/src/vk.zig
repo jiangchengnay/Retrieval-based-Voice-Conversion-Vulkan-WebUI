@@ -61,6 +61,15 @@ pub const Context = struct {
     queue: c.VkQueue,
     cmd_pool: c.VkCommandPool,
     props: c.VkPhysicalDeviceProperties,
+    max_workgroup_count: [3]u32,
+    max_workgroup_invocations: u32,
+    max_shared_memory_size: u32,
+    /// 物理设备内存属性（静态，设备创建后不变）。用于分配前检查
+    /// maxMemoryAllocationSize，并把 OOM 分类为「超单次上限」还是
+    /// 「总量/碎片不足」。
+    memory_props: c.VkPhysicalDeviceMemoryProperties,
+    /// 单次分配上限（VkPhysicalDeviceMaintenance3Properties，device 级）。
+    max_memory_allocation_size: u64 = 0,
 
     // D1a-2（性能攻坚）：一次传输（upload/download/fill）的**常驻**资源池。
     // 原实现每次传输都 vkCreateBuffer+vkAllocateMemory（上传/下载/分配每
@@ -227,6 +236,32 @@ pub const Context = struct {
         var cmd_pool: c.VkCommandPool = null;
         try check(c.vkCreateCommandPool(device, &cpci, null, &cmd_pool));
 
+        var memory_props: c.VkPhysicalDeviceMemoryProperties = undefined;
+        c.vkGetPhysicalDeviceMemoryProperties(picked, &memory_props);
+        var maint3 = std.mem.zeroes(c.VkPhysicalDeviceMaintenance3Properties);
+        maint3.sType = c.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES;
+        var props2 = std.mem.zeroes(c.VkPhysicalDeviceProperties2);
+        props2.sType = c.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        props2.pNext = &maint3;
+        c.vkGetPhysicalDeviceProperties2(picked, &props2);
+
+        // Device limits（用于 grid clamp / 跨设备安全分段）。
+        const limits = picked_props.limits;
+        // env override: RVC_MAX_GRID_COUNT<=0 表示不覆盖（走设备 limits）。
+        var max_counts = [3]u32{
+            limits.maxComputeWorkGroupCount[0],
+            limits.maxComputeWorkGroupCount[1],
+            limits.maxComputeWorkGroupCount[2],
+        };
+        if (std.process.getEnvVarOwned(std.heap.page_allocator, "RVC_MAX_GRID_COUNT")) |v| {
+            defer std.heap.page_allocator.free(v);
+            if (std.fmt.parseInt(u32, v, 10)) |ov| {
+                if (ov > 0) {
+                    max_counts = .{ ov, ov, ov };
+                }
+            } else |_| {}
+        } else |_| {}
+
         return .{
             .instance = instance,
             .physical_device = picked,
@@ -235,6 +270,11 @@ pub const Context = struct {
             .queue = queue,
             .cmd_pool = cmd_pool,
             .props = picked_props,
+            .max_workgroup_count = max_counts,
+            .max_workgroup_invocations = limits.maxComputeWorkGroupInvocations,
+            .max_shared_memory_size = limits.maxComputeSharedMemorySize,
+            .memory_props = memory_props,
+            .max_memory_allocation_size = maint3.maxMemoryAllocationSize,
         };
     }
 
@@ -259,4 +299,33 @@ pub const Context = struct {
     pub fn deviceName(self: *const Context) [*:0]const u8 {
         return @ptrCast(&self.props.deviceName);
     }
+
+    pub fn maxWorkgroupCountX(self: *const Context) u32 { return self.max_workgroup_count[0]; }
+    pub fn maxWorkgroupCountY(self: *const Context) u32 { return self.max_workgroup_count[1]; }
+    pub fn maxWorkgroupCountZ(self: *const Context) u32 { return self.max_workgroup_count[2]; }
+    pub fn maxWorkgroupCountMin(self: *const Context) u32 {
+        return @min(self.max_workgroup_count[0], @min(self.max_workgroup_count[1], self.max_workgroup_count[2]));
+    }
+    pub fn maxWorkgroupInvocations(self: *const Context) u32 { return self.max_workgroup_invocations; }
+    pub fn maxSharedMemorySize(self: *const Context) u32 { return self.max_shared_memory_size; }
 };
+
+/// 分配前检查单次大小是否超过物理设备的 maxMemoryAllocationSize。
+/// 这个字段是静态的（设备创建后不变），超过它 vkAllocateMemory 必然
+/// 返回 VK_ERROR_OUT_OF_DEVICE_MEMORY，与「总量/碎片不足」无法区分。
+/// 提前检查可以把两种情况在日志里分开。
+pub fn checkAllocSize(ctx: *const Context, size: u64, type_index: u32) !void {
+    if (type_index >= ctx.memory_props.memoryTypeCount) return error.BadMemoryType;
+    const ti: usize = @intCast(type_index);
+    const mt = ctx.memory_props.memoryTypes[ti];
+    const max = ctx.max_memory_allocation_size;
+    if (max != 0 and size > max) {
+        const hi: usize = @intCast(mt.heapIndex);
+        const heap = ctx.memory_props.memoryHeaps[hi];
+        std.debug.print(
+            "[mem] alloc {d} B > maxMemoryAllocationSize {d} B (heap {d} B, type {d})\n",
+            .{ size, max, heap.size, type_index },
+        );
+        return error.AllocTooLarge;
+    }
+}

@@ -69,12 +69,17 @@ _4G_ENV = {
     "RVC_OUT_NO_POOL": "1",          # vulkan_ops.py 输出池关闭（默认池开）
 }
 
-# 正常模式注入的 env（T7b：与 low4g 分支一致的图化门控；DEC/ASYNC 保持默认 0）
+# 正常模式注入的 env（T7b：与 low4g 分支一致的图化门控；ASYNC 保持默认 0）
+# 2026-10-13：纳入 GRAPH_DEC（dec 前向整链图化）——已实测 batch=1 与 batch=3
+# 均 loss 逐位一致（bit-exact，见 _diag/opt_goal.md），CPU-time 稳定时段
+# −2~4%。env 可回退（RVC_TRAIN_GRAPH_DEC=0）。
 _NORMAL_ENV = {
     "RVC_TRAIN_GRAPH": "1",          # 判别器 fwd 图化（t0_baseline.md §2）
     "RVC_TRAIN_GRAPH_BWD": "1",      # 判别器 bwd 图化
     "RVC_TRAIN_GRAPH_ENCQ": "1",     # 编码器队列图化
     "RVC_TRAIN_GRAPH_FLOW": "1",     # flow 图化
+    "RVC_TRAIN_GRAPH_DEC": "1",      # dec 前向整链图化（bit-exact 实测）
+    "RVC_TRAIN_GRAPH_DEC_BWD": "1",  # dec 反向整链图化（本次 A/B 验证）
 }
 
 

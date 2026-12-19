@@ -1,0 +1,43 @@
+// split-K matmul: C[M,N] = sum_z A_z[M,Kz] @ B_z[Kz,N].
+// A [M,K] / B [K,N] row-major; split z covers K range [z*chunk,(z+1)*chunk).
+// Partial output [splitk,M,N]; reduce_slices.comp sums over z.
+#version 450
+layout(local_size_x=16, local_size_y=16, local_size_z=1) in;
+layout(set=0,binding=0) readonly buffer BA { float a[]; };
+layout(set=0,binding=1) readonly buffer BB { float b[]; };
+layout(set=0,binding=2) buffer BC { float c[]; };
+layout(push_constant) uniform PC { uint M; uint K; uint N; uint splitk; } pc;
+const uint KB = 16u;
+shared float sA[16][17];
+shared float sB[16][16];
+void main() {
+    const uint lx = gl_LocalInvocationID.x;
+    const uint ly = gl_LocalInvocationID.y;
+    const uint tid = ly * 16u + lx;
+    const uint tr = gl_WorkGroupID.y;
+    const uint tc = gl_WorkGroupID.x;
+    const uint z = gl_WorkGroupID.z;
+    if (z >= pc.splitk) return;
+    const uint rowBase = tr * 16u;
+    const uint colBase = tc * 16u;
+    const uint kchunk = (pc.K + pc.splitk - 1u) / pc.splitk;
+    const uint kstart = z * kchunk;
+    const uint kend = min(kstart + kchunk, pc.K);
+    float acc = 0.0;
+    for (uint kt = kstart; kt < kend; kt += KB) {
+        const uint r = tid >> 4u;
+        const uint cc = tid & 15u;
+        const uint row = rowBase + r;
+        const uint kk = kt + cc;
+        sA[r][cc] = (row < pc.M && kk < kend) ? a[row * pc.K + kk] : 0.0;
+        const uint kb = r;   // K row in block (0..15)
+        const uint col = colBase + cc;
+        sB[kb][cc] = (kt + kb < kend && col < pc.N) ? b[(kt + kb) * pc.N + col] : 0.0;
+        barrier();
+        for (uint k = 0u; k < KB; k++) acc += sA[ly][k] * sB[k][lx];
+        barrier();
+    }
+    const uint ro = rowBase + ly;
+    const uint co = colBase + lx;
+    if (ro < pc.M && co < pc.N) c[(z * pc.M + ro) * pc.N + co] = acc;
+}

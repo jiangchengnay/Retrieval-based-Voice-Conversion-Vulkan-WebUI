@@ -78,7 +78,7 @@ class VCBackendBase(Backend):
         if not model:
             raise ValueError(
                 "profile.ctx 缺少必需的 'model' 键（.pth 路径或模型名）；"
-                "示例：profile.with_ctx(model='gan1_e50_s4100.pth', sid=0, "
+                "示例：profile.with_ctx(model='your_model.pth', sid=0, "
                 "index_rate=0.0, f0_method='pm')"
             )
 
@@ -134,6 +134,7 @@ class VCBackendBase(Backend):
         slice_length = float(p.get("slice_length", 0))
         retrieval_mode = str(p.get("retrieval_mode", "ivf"))
         brute_mix = float(p.get("brute_mix", 0.0))
+        range_adapt = p.get("range_adapt")
 
         # 临时 wav：FLOAT 32-bit IEEE float 无损往返，保证与直调路径输入逐位一致
         from runtime.dsp.audio_io import write_audio
@@ -157,6 +158,7 @@ class VCBackendBase(Backend):
                 slice_length=slice_length,
                 retrieval_mode=retrieval_mode,
                 brute_mix=brute_mix,
+                range_adapt=range_adapt,
             )
             dt = time.perf_counter() - t0
         finally:
@@ -193,7 +195,7 @@ class VulkanBackend(VCBackendBase):
     def capabilities(self) -> dict:
         """能力声明（R5 v0.2 建议稿接口位，只读声明现状、不改变执行语义）。
 
-        后端抽象接口位；**待评审冻结**。
+        对齐 _diag/vk06_backend_abstraction.md §3；**待双轨评审冻结、未决项 1**。
         以下为**引擎层现状**的自报（vulkan_ops 语义未动）：
 
         - ``pool``: True —— vulkan_ops 输出池复用已启用（vulkan_ops.py:336-506，

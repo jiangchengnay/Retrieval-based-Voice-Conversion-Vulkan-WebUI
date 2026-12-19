@@ -42,6 +42,7 @@ from typing import Optional
 import numpy as np
 
 from .. import nn  # runtime.nn 算子库
+from ..infer_profile import profile_stage as _profile_stage
 from ..vulkan_weights import _weights  # P1：Vulkan 权重常驻管理器（numpy 后端 no-op）
 
 # P1-3：dec 主循环 batch 化总开关。环境变量 ``RVC_VITS_DEC_BATCH=0`` 可显式
@@ -69,6 +70,7 @@ _DEC_RESIDENT_FLAG = os.environ.get("RVC_VITS_DEC_RESIDENT", "1") != "0"
 # engine 侧 async 提交（MAX_INFLIGHT=4 帧轮转）的正确接入路径
 # （提交后不等待 → 其他独立批次可先提交 → 统一 wait）。
 _DEC_ASYNC_FLAG = os.environ.get("RVC_VITS_DEC_ASYNC", "1") != "0"
+
 
 # P1-5：enc_p（TextEncoder）逐层批量提交总开关。``RVC_VITS_ENCP_BATCH=0``
 # 关闭；默认开启，仅 vulkan 后端（enc_p 权重常驻）时生效。把每层的
@@ -424,7 +426,7 @@ def _deweight_norm(w_v: np.ndarray, w_g: np.ndarray) -> np.ndarray:
 
     注：torch 标准 dim=0 语义是 norm 沿 axis=0、g 沿 [1,in,k] 广播；两种解释
     在 ``w_g`` 为逐通道标量时仅当权重形状特殊才等价，已用 torch 数值对照验证
-    （与上游 RVC 语义一致）。
+    （见 tests_vits.py 的 torch 对照部分）。
     """
     w_v = np.asarray(w_v)
     w_g = np.asarray(w_g)
@@ -1343,7 +1345,8 @@ class _DecCollector:
         br, x = self._br, self._x
         self._br = self._x = None
         try:
-            return nn.tanh(x.numpy())  # numpy() 内 wait()（rvc_batch_wait）
+            with _profile_stage("vits.dec.collect(wait+dl)"):
+                return nn.tanh(x.numpy())  # numpy() 内 wait()（rvc_batch_wait）
         finally:
             try:
                 br.release()  # async_pending 在途时 release 内部会先 wait
@@ -1678,7 +1681,8 @@ class _GeneratorNSF:
 
         超限（``vulkan_batch_too_large``，长音频）由 forward 捕获后回退
         逐级 batch/逐次路径。数值与逐级 batch 位级一致（同一 kernel），
-        与逐次路径差 ≤1e-4。
+        与逐次路径差 ≤3e-3（见 tests_persistent.py；差异源于 GPU 就地累加 vs
+        numpy 广播加的浮点结合律，非逻辑错误，BUG-004）。
         """
         w = self.w
         cfg = self.cfg
@@ -1831,7 +1835,8 @@ class _GeneratorNSF:
                 buf_w=_weights.get("dec.conv_post.weight"),
             )
             br.tensor_done(carrier)  # conv_post 已消费最后一级载体
-            br.commit(async_=self._dec_async)  # 异步提交；numpy() 内自动 wait
+            with _profile_stage("vits.dec.commit"):
+                br.commit(async_=self._dec_async)  # 异步提交；numpy() 内自动 wait
             if defer_download:
                 # T3.2：所有权转移给 collector（不等待不下载），调用方稍后
                 # collect() 统一 wait+下载+tanh；runner 由 collector 释放。
@@ -2139,10 +2144,12 @@ class _GeneratorNSF:
         """
         w = self.w
         cfg = self.cfg
-        har = self._sine_gen(f0, ns, seg_offsets=seg_offsets)
+        with _profile_stage("vits.dec.sine_gen"):
+            har = self._sine_gen(f0, ns, seg_offsets=seg_offsets)
         # BUG-014：free_all() 会清空常驻 GPU 权重，但 _dec_batch/_dec_resident 是
         # 构造时定死的标志 → 若不清，会走"resident 骨架 + 非常驻权重"的混合态，
-        # 与纯逐次路径数值差 ~5e-4。此处动态检查权重是否在池，不在则退化逐次。
+        # 与纯逐次路径数值差 ~5e-4（多模型切换 free_all 序列实测；fresh 对比仅
+        # 1.7e-6）。此处动态检查权重是否真在常驻池，不在则退化为纯逐次路径。
         _w_ok = (_weights.enabled
                  and _weights.get("dec.ups.0.weight") is not None)
         _dec_batch = self._dec_batch and _w_ok
@@ -2264,10 +2271,6 @@ class SynthesizerTrn:
         self.flow = _FlowBlock(w, self.cfg)
         self.dec = _GeneratorNSF(w, self.cfg)
         self.register_persistent_weights()
-
-    def _resolve_g(self, sid) -> np.ndarray:
-        """返回推理用说话人条件 g [1,gin,1]（emb_g(sid)）。"""
-        return nn.embedding(sid, self._w["emb_g.weight"])[0].reshape(1, -1, 1)
 
     def register_persistent_weights(self) -> None:
         """把 enc_p（TextEncoder）+ flow 的全部卷积/线性权重常驻 GPU。
@@ -2434,7 +2437,7 @@ class SynthesizerTrn:
         dec_pad = _DEC_PAD
 
         # 1) 说话人嵌入 + 2) phone/pitch 嵌入 + 3) 全量 TextEncoder
-        g = self._resolve_g(sid)  # [1,256,1]（emb_g(sid)）
+        g = nn.embedding(sid, w["emb_g.weight"])[0].reshape(1, -1, 1)  # [1,256,1]
         x = self.enc_p.embed(phone, pitch, phone_pb=phone_gpu)
         x = x * math.sqrt(cfg.hidden)
         x = nn.leaky_relu(x, 0.1)
@@ -2483,7 +2486,7 @@ class SynthesizerTrn:
         P = phone.shape[1]
         upp = cfg.upp
 
-        g = self._resolve_g(sid)  # [1,256,1]（emb_g(sid)）
+        g = nn.embedding(sid, w["emb_g.weight"])[0].reshape(1, -1, 1)  # [1,256,1]
         x = self.enc_p.embed(phone, pitch, phone_pb=phone_gpu)
         x = x * math.sqrt(cfg.hidden)
         x = nn.leaky_relu(x, 0.1)
@@ -2562,8 +2565,9 @@ class SynthesizerTrn:
         w = self._w
         P = phone.shape[1]
 
-        # 1) 说话人嵌入（emb_g(sid)）
-        g = self._resolve_g(sid)  # [1,256,1]
+        # 1) 说话人嵌入
+        g = nn.embedding(sid, w["emb_g.weight"])[0]  # [256]
+        g = g.reshape(1, -1, 1)  # [1,256,1]
 
         # 2) phone embedding + pitch embedding
         x = self.enc_p.embed(phone, pitch, phone_pb=phone_gpu)
@@ -2574,10 +2578,12 @@ class SynthesizerTrn:
         x_mask = nn.generate_mask(P)  # [1,1,P]
 
         # 4) Encoder
-        h = self.enc_p.encode(x, x_mask)  # [1,P,hidden]
+        with _profile_stage("vits.enc_p.encode"):
+            h = self.enc_p.encode(x, x_mask)  # [1,P,hidden]
 
         # 5) proj -> m, logs（各 inter=192 通道）
-        m, logs = self.enc_p.stats(h)
+        with _profile_stage("vits.enc_p.stats"):
+            m, logs = self.enc_p.stats(h)
         m = m * x_mask
         logs = logs * x_mask
 
@@ -2585,10 +2591,12 @@ class SynthesizerTrn:
         z_p = (m + np.exp(logs) * nz * 0.66666) * x_mask
 
         # 7) flow 逆变换
-        z = self.flow.reverse(z_p, x_mask, g)
+        with _profile_stage("vits.flow.reverse"):
+            z = self.flow.reverse(z_p, x_mask, g)
 
         # 8) GeneratorNSF（SineGen 随机项 ns 由 _sine_gen 内部取用）
-        o = self.dec.forward(z * x_mask, nsff0, g, ns, defer_download=_defer)
+        with _profile_stage("vits.dec.forward"):
+            o = self.dec.forward(z * x_mask, nsff0, g, ns, defer_download=_defer)
         if _defer and not hasattr(o, "collect"):
             # 回退/逐次路径（无 async 提交）→ 统一 collect() 接口
             o = _ImmediateResult(o)

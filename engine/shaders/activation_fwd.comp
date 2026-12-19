@@ -1,7 +1,7 @@
 // Activation forward — one shader, two modes:
 //   mode 0: sigmoid  a[i] = 1 / (1 + exp(-clip(x, -50, 50)))
 //   mode 1: tanh     a[i] = tanh(x)
-// sigmoid / tanh 前向（标准语义）。
+// 语义与 runtime/models/vits_train.py 的 AutogradTape.sigmoid/tanh 前向一致。
 // 输入 x 只读、输出 a 就地/独立；逐元素一线程，grid gx=ceilDiv(n,256)。
 #version 450
 
@@ -23,6 +23,9 @@ void main() {
         const float c = clamp(v, -50.0, 50.0);
         o[i] = 1.0 / (1.0 + exp(-c));
     } else {
-        o[i] = tanh(v);
+        // tanh 饱和保护：GLSL tanh 按 (e^{2x}-1)/(e^{2x}+1) 实现，|x|≳89
+        // 时 exp(2x) 上溢 → inf/inf = nan。|x|>15 时 f32 tanh 已饱和到 ±1
+        // （numpy tanh 同），故 clamp 后逐位等价、仅防溢出。
+        o[i] = tanh(clamp(v, -15.0, 15.0));
     }
 }

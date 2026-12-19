@@ -34,7 +34,7 @@ FeatureIndex 保存格式一致，旧代码用 ``FeatureIndex.load`` 读 .ivf.np
 用法::
 
     ivf = IVFIndex(dim=768, nlist=256, nprobe=1)
-    ivf.train(vectors)              # 粗量化器中心（自带 minibatch-kmeans）
+    ivf.train(vectors)              # 粗量化器中心（minibatch-kmeans，复用 train_index）
     ivf.add(vectors, ids)           # 分桶
     scores, inds = ivf.search(query, k=8)
     vecs = ivf.vectors_by_rows(inds)
@@ -58,7 +58,7 @@ __all__ = ["IVFIndex"]
 _QUERY_CHUNK = 8
 # 分桶分配分块（控制 [chunk, nlist] float64 中间阵峰值）
 _ASSIGN_CHUNK = 8192
-# kmeans 强度（IVF 自带的 minibatch_kmeans）：大特征集
+# kmeans 强度（复用 runtime/train/train_index.minibatch_kmeans）：大特征集
 # （>20 万条）用更强的批量/迭代避免中心坍缩导致桶严重失衡（默认弱参数
 # 在无聚类结构的随机数据上会把查询拖回接近全量暴力）。
 _KMEANS_BATCH = 1024
@@ -78,44 +78,6 @@ def _pairwise_l2(a: np.ndarray, b: np.ndarray, chunk: int = 4096) -> np.ndarray:
         out[:, s:e] = a2[:, None] + b2[None, s:e] - 2.0 * (a @ b[s:e].T)
     np.maximum(out, 0.0, out=out)
     return out
-
-
-def _minibatch_kmeans(X: np.ndarray, n_clusters: int, batch_size: int = 256,
-                      iters: int = 8, seed: int = 42) -> np.ndarray:
-    """简化版 mini-batch KMeans（零 sklearn 依赖），供 IVF 粗量化器中心使用。
-
-    与 sklearn MiniBatchKMeans 的语义差异：中心随机采样初始化（不跑
-    kmeans++）；每轮随机取小批量，对命中中心用该批点均值整批重估（不做
-    指数衰减）。行为合理且可复现（固定 seed），足够作为粗量化中心。
-
-    Args:
-        X: [N, D] float32 特征。
-        n_clusters: 中心数（> N 时自动缩到 N）。
-        batch_size: 每轮小批量大小。
-        iters: 迭代轮数。
-        seed: 随机种子。
-
-    Returns:
-        [k, D] float32 聚类中心，k = min(n_clusters, N)。
-    """
-    X = np.asarray(X, dtype=np.float32)
-    if X.ndim != 2:
-        raise ValueError(f"minibatch_kmeans 需要 [N, D] 输入，实际 {X.ndim}D")
-    n = X.shape[0]
-    k = int(min(n_clusters, n))
-    if k <= 0:
-        raise ValueError("n_clusters 必须为正")
-    rng = np.random.default_rng(seed)
-    centers = X[rng.choice(n, k, replace=False)].astype(np.float64).copy()
-    bs = min(batch_size, n)
-    for _ in range(iters):
-        batch = X[rng.choice(n, bs, replace=False)]  # [bs, D]
-        dist = _pairwise_l2(batch, centers)
-        assign = np.argmin(dist, axis=1)
-        for c in np.unique(assign):
-            sel = batch[assign == c]
-            centers[c] = sel.mean(axis=0)
-    return centers.astype(np.float32)
 
 
 class IVFIndex:
@@ -169,7 +131,7 @@ class IVFIndex:
     def train(self, vectors: np.ndarray, seed: int = 42,
               batch_size: int = _KMEANS_BATCH,
               iters: int = _KMEANS_ITERS) -> "IVFIndex":
-        """用 minibatch-kmeans 训练粗量化器中心（IVF 自带实现）。
+        """用 minibatch-kmeans 训练粗量化器中心（复用 train_index 的实现）。
 
         Args:
             vectors: [N, D] float32 训练特征（可传大特征集的代表中心）。
@@ -190,14 +152,16 @@ class IVFIndex:
         if k <= 0:
             raise ValueError("训练样本数不足以训练任何桶")
         self.nlist = k
-        self.centroids = _minibatch_kmeans(
+        # 延迟导入：避免模块级循环依赖（train_index 顶层会 import 本模块）
+        from runtime.train.train_index import minibatch_kmeans
+        self.centroids = minibatch_kmeans(
             vectors, n_clusters=k, batch_size=int(batch_size),
             iters=int(iters), seed=seed,
         ).astype(np.float32)
         return self
 
     def set_centroids(self, centroids: np.ndarray) -> "IVFIndex":
-        """直接设置已训练好的粗量化中心（供外部复用其聚类中心，
+        """直接设置已训练好的粗量化中心（供 train_index 复用其 step-3 中心，
         避免对同一批数据重复聚类）。
 
         Args:
@@ -231,7 +195,7 @@ class IVFIndex:
         Args:
             vectors: [N, D] float32。
             ids: [N] int64 外部 id（缺省为连续行号）。
-            assignments: [N] int64 预计算桶标签（已分桶时传入，
+            assignments: [N] int64 预计算桶标签（train_index 已分桶时传入，
                 避免重复计算；校验长度后直接使用）。
         """
         vectors = np.asarray(vectors, dtype=np.float32)

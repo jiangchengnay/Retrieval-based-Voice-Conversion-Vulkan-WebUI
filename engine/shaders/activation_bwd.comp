@@ -2,7 +2,8 @@
 // (engine BatchEntry binds <=4 buffers; mode via push constant):
 //   mode 0: sigmoid_bwd  dst = go * s * (1 - s)   s = out (sigmoid 前向输出)
 //   mode 1: tanh_bwd     dst = go * (1 - t * t)   t = out (tanh 前向输出)
-// 以『前向输出』为输入；f64 计算 → f32。
+// 语义与 runtime/nn_backward.py 的 sigmoid_backward/tanh_backward 一致
+// （均以『前向输出』为输入；f64 计算 → f32，逐位对齐 f32 参考）。
 // 输入 out（前向激活值）与 go（输出梯度），逐元素一线程，grid gx=ceilDiv(n,256)。
 #version 450
 

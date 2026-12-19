@@ -2,6 +2,31 @@
 
 本项目遵循语义化版本（`主.次.修订`）。日期格式 YYYY-MM-DD。
 
+## [1.0.0] - 2026-12-19
+
+干净发布树（旧历史因含本地私有数据未保留，见 docs/20）。
+
+### 变更
+- **Vulkan 后端全面替换 CUDA**：`engine/`（Zig + GLSL，86 个文件）与 `runtime/backend_vulkan.py`、`runtime/vulkan_ops.py` 承接计算。
+- **索引格式变化**：faiss `.index` → `.ivf.npz`（`runtime/ivf_index.py`）/ `.npz`；NPY 仍用于训练中间特征与可选推理输入，未整体弃用。
+- **实时入口迁移**：`runtime/realtime.py`（占位模块，恒不可用）已移除；实时能力见 `infer/rtrvc.py`、`realtime_gui.py`、`RVCRealtimeVST/`。
+- **新增**：VST 插件工程 `RVCRealtimeVST/`、多语言 `i18n/`、`tools/bench/` 基准套件、HTTP API + WebUI。
+- **文档**：`docs/` 由 1 份扩展为 237 份（架构、决策记录、验证基线、事故与损失清单等）。
+
+### 兼容性
+- 音色模型权重仍为 `.pth`（`torch_compat.load_pth`，不依赖 torch）。
+- 旧的 faiss `.index` 索引由 `runtime/faiss_reader.py` 读取。
+
+### 说明
+- 性能数值随本机负载波动很大（见 docs/19 与 tools/bench/reports/），仅供参照，不是稳定基线。
+
+## v0.7.0-alpha (unreleased local staging)
+- 版本定位：从开发机实验仓库整理为可尝试运行的 Vulkan 同后端 alpha 基线。
+- 明确标注：**网页 UI 可用性未知，未经过端到端测试**。
+- 开始去除设备/个人路径硬编码（部分 Pro VII 字符串、默认磁盘监控路径、run.py 个人工作区默认值、WebUI 个人模型默认值）；历史 docs 仍可能有旧假设，发布前需清理。
+- 补充通用 README/安装/CLI smoke 说明。
+- 未达成 v1.0：端到端个人用户跑通、同后端设备广泛验证、稳定发布。
+
 ## [0.0.2] - 2026-10-12
 
 修复全链路审计（RVC-Audit2）发现的 13 个缺陷，全部经复现验证 + 测试套件回归。

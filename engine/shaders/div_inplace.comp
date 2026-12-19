@@ -1,0 +1,29 @@
+// In-place elementwise divide: a[i] /= b[i].
+// a is the in-place output (binding 0), b read-only (binding 1).
+// 用于 AdamW 图化：numpy 侧 mhat = m/mdn（真除），须复现 f32 真除
+// 而非乘倒数（后者 rel ~7e-9，违反 bit-exact）。float4 主路径。
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer BA { float a[]; };
+layout(set = 0, binding = 1) readonly buffer BB { float b[]; };
+
+layout(push_constant) uniform PC {
+    uint N;
+} pc;
+
+void main() {
+    const uint gid = gl_GlobalInvocationID.x;
+    const uint i4 = gid * 4u;
+    if (i4 + 3u < pc.N) {
+        vec4 va = vec4(a[i4], a[i4 + 1u], a[i4 + 2u], a[i4 + 3u]);
+        vec4 vb = vec4(b[i4], b[i4 + 1u], b[i4 + 2u], b[i4 + 3u]);
+        va /= vb;
+        a[i4] = va.x; a[i4 + 1u] = va.y; a[i4 + 2u] = va.z; a[i4 + 3u] = va.w;
+        return;
+    }
+    for (uint i = i4; i < pc.N && i < i4 + 4u; i++) {
+        a[i] /= b[i];
+    }
+}

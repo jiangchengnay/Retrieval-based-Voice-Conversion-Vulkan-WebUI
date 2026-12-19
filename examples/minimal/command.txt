@@ -1,0 +1,1 @@
+python\python.exe run.py --audio examples\minimal\input_5s.wav --model assets\weights\YOUR_MODEL.pth --mode l2 --out outputs\example_out.wav

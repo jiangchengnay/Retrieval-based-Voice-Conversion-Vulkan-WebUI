@@ -96,7 +96,7 @@ void main() {
 
         const float r = rvc_sigmoid(gx_all[gx_base + i] + acc_r);
         const float z = rvc_sigmoid(gx_all[gx_base + H + i] + acc_z);
-        const float n = tanh(gx_all[gx_base + 2u * H + i] + r * acc_n);
+        const float n = tanh(clamp(gx_all[gx_base + 2u * H + i] + r * acc_n, -15.0, 15.0));
         const float h_new = (1.0 - z) * n + z * h_shared[i];
 
         o[t * H2 + out_off + i] = h_new;

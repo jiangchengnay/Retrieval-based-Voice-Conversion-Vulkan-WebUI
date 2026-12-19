@@ -1,0 +1,69 @@
+// Fused AdamW: p/m/v updated in one dispatch (replaces 14 ops).
+//
+// Bit-exactness: the original path ran 14 separate kernels, so every
+// intermediate was rounded to f32 in a buffer. To reproduce that here,
+// every step is bound to a `precise` variable so glslc emits
+// NoContraction and cannot fuse `a*b + c` into an FMA (which would
+// skip the intermediate rounding and change results in the last bit).
+//
+// Sequence (matches gpu_optimizer.py order exactly):
+//   g2    = g * g
+//   mn    = (b1 * m) + (c1 * g)
+//   vn    = (b2 * v) + (c2 * g2)
+//   d1    = vn * inv_b2c
+//   d2    = sqrt(d1)
+//   den   = d2 + eps
+//   q1    = mn / den
+//   upd   = q1 * coef
+//   p1    = p * wd_f
+//   pn    = p1 - upd
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer BP { float p[]; };
+layout(set = 0, binding = 1) buffer BM { float m[]; };
+layout(set = 0, binding = 2) buffer BV { float v[]; };
+layout(set = 0, binding = 3) readonly buffer BG { float g[]; };
+
+layout(push_constant) uniform PC {
+    uint N;
+    float wd_f;
+    float b1;
+    float b2;
+    float c1;
+    float c2;
+    float inv_b2c;
+    float eps;
+    float coef;
+} pc;
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.N) return;
+
+    const float gv = g[i];
+    precise float g2 = gv * gv;
+
+    precise float m1 = pc.b1 * m[i];
+    precise float m2 = pc.c1 * gv;
+    precise float mn = m1 + m2;
+
+    precise float v1 = pc.b2 * v[i];
+    precise float v2 = pc.c2 * g2;
+    precise float vn = v1 + v2;
+
+    precise float d1 = vn * pc.inv_b2c;
+    precise float d2 = sqrt(d1);
+    precise float den = d2 + pc.eps;
+
+    precise float q1 = mn / den;
+    precise float upd = q1 * pc.coef;
+
+    precise float p1 = p[i] * pc.wd_f;
+    precise float pn = p1 - upd;
+
+    p[i] = pn;
+    m[i] = mn;
+    v[i] = vn;
+}

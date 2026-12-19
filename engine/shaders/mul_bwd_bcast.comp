@@ -1,0 +1,55 @@
+// Fused mul backward, 3 modes, 4 bindings (BatchEntry limit).
+// mode0 full:    ga[i]=go[i]*b[i], gb[i]=go[i]*a[i]   (elementwise)
+// mode1 bcast P: ga[c,p]=go[c,p]*b[p], gb[p]=sum_c go[c,p]*a[c,p]
+// mode2 bcast C: ga[c,p]=go[c,p]*b[c], gb[c]=sum_p go[c,p]*a[c,p]
+// f64 intermediates match nn_backward.mul_backward.
+#version 450
+layout(local_size_x=64) in;
+layout(set=0,binding=0) buffer BGO { float go[]; };
+layout(set=0,binding=1) readonly buffer BA { float a[]; };
+layout(set=0,binding=2) readonly buffer BB { float b[]; };
+layout(set=0,binding=3) buffer BGB { float gb[]; };
+layout(push_constant) uniform PC { uint C; uint P; uint mode; uint B; } pc;
+shared double sacc[64];
+void main() {
+  const uint lane = gl_LocalInvocationID.x;
+  if (pc.mode == 0u) {
+    const uint i = gl_GlobalInvocationID.x;
+    const uint n = pc.B * pc.C * pc.P;
+    if (i >= n) return;
+    const double gd = double(go[i]);
+    go[i] = float(gd * double(b[i]));
+    gb[i] = float(gd * double(a[i]));
+    return;
+  }
+  if (pc.mode == 1u) {
+    const uint p = gl_WorkGroupID.x;
+    const double bd = double(b[p]);
+    double acc = 0.0;
+    const uint bc = pc.B * pc.C;
+    for (uint bi = lane; bi < bc; bi += 64u) {
+      const uint idx = bi * pc.P + p;
+      const double gd = double(go[idx]);
+      go[idx] = float(gd * bd);
+      acc += gd * double(a[idx]);
+    }
+    sacc[lane] = acc; barrier();
+    for (uint s = 32u; s > 0u; s >>= 1u) { if (lane < s) sacc[lane] += sacc[lane+s]; barrier(); }
+    if (lane == 0u) gb[p] = float(sacc[0]);
+    return;
+  }
+  const uint c = gl_WorkGroupID.x;
+  const double bd = double(b[c]);
+  double acc = 0.0;
+  const uint bp = pc.B * pc.P;
+  for (uint bi = lane; bi < bp; bi += 64u) {
+    const uint bb = bi / pc.P;
+    const uint idx = (bb * pc.C + c) * pc.P + (bi - bb * pc.P);
+    const double gd = double(go[idx]);
+    go[idx] = float(gd * bd);
+    acc += gd * double(a[idx]);
+  }
+  sacc[lane] = acc; barrier();
+  for (uint s = 32u; s > 0u; s >>= 1u) { if (lane < s) sacc[lane] += sacc[lane+s]; barrier(); }
+  if (lane == 0u) gb[c] = float(sacc[0]);
+}

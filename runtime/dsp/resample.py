@@ -97,7 +97,7 @@ def _resample_sinc(x: np.ndarray, n_out: int, radius: int = 12,
     ``floor(pos) ± radius`` 用 ``sinc × Kaiser`` 加权求和（标准多相带限
     插值 / 抗混叠重采样）。相比 ``linear``（2 点线性插值）引入的镜像伪影
     与高频衰减，sinc 核在源 Nyquist 内保持高频、带外零镜像（实测
-    40k→48k：16-19.5k 异常带 0 vs linear 119）。
+    40k→48k：16-19.5k 异常带 0 vs linear 119，见 _diag/gd_decide_rs.py）。
     radius 为单侧抽头数（共 2r+1 抽头，默认 12 兼顾质量/速度），beta 为
     Kaiser 窗形状参数。
     """

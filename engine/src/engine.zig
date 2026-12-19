@@ -14,11 +14,25 @@ const recorder = @import("recorder.zig");
 const shaders = @import("shaders");
 
 const MatMulPush = extern struct { m: u32, k: u32, n: u32, tile: u32 };
+const SplitKPush = extern struct { m: u32, k: u32, n: u32, splitk: u32 };
+const ReduceSlicesPush = extern struct { ntot: u32, splitk: u32 };
 const ElemPush = extern struct { n: u32, base_off: u32 = 0 };
 /// In-place LeakyReLU push constants: element count + float slope (the
 /// f32 bit pattern is passed through the u32 slot and reinterpretted by
 /// the shader's `float slope` member — same 8-byte layout).
 const LeakyPush = extern struct { n: u32, slope: f32 };
+/// Fused AdamW push constants (1 u32 + 8 f32 = 36 bytes).
+const AdamWPush = extern struct {
+    n: u32,
+    wd_f: f32,
+    b1: f32,
+    b2: f32,
+    c1: f32,
+    c2: f32,
+    inv_b2c: f32,
+    eps: f32,
+    coef: f32,
+};
 /// conv1d_groups 反向（DiscriminatorS bp）——3 个 dispatch 模式（mode 0=gx
 /// 1=gw 2=gb），每次一个输出 buffer（BatchEntry 绑定上限 4）。字段序与
 /// shaders/conv1d_groups_bwd.comp 的 12 u32 布局逐一对齐（J24 加 dilation）。
@@ -187,6 +201,43 @@ const MulBwdPush = extern struct { n: u32, mode: u32 };
 const SliceBwdPush = extern struct { B: u32, C_in: u32, C_out: u32, T: u32, start: u32, mode: u32 };
 /// gating 反向（op42）：push 与 GatingPush 同布局（n, lg, h, off）。
 const GatingBwdPush = extern struct { n: u32, lg: u32, h: u32, off: u32 };
+/// op46：softmax 反向（按行）out = y * (go - sum(go*y))。push 与 SoftmaxPush 同布局。
+const SoftmaxBwdPush = extern struct { rows: u32, cols: u32 };
+/// op45：layer_norm 反向。mode 0=gx 1=ggamma 2=gbeta；eps 为 f32 位模式。
+const LayerNormBwdPush = extern struct { rows: u32, cols: u32, eps_bits: u32, mode: u32 };
+/// op48：deweight_norm 反向。mode 0=gv 1=gg；eps 为 f32 位模式。
+const DeweightNormBwdPush = extern struct { O: u32, cols: u32, eps_bits: u32, mode: u32 };
+/// op49：N-D permute（通用，≤4D）。out=permute(src,perm)。10 u32。
+const PermutePush = extern struct { ndim: u32, in_shape: [4]u32, perm: [4]u32, total: u32 };
+/// op50/51：广播 elementwise（add/mul）。a 为全张量，b 广播到 a（shader 内算 stride）。
+const BcastPush = extern struct { ndim: u32, a_shape: [4]u32, b_shape: [4]u32, total: u32 };
+/// op52：单轴常量 pad。out = pad(src, pad_l, pad_r, axis, fill)。
+const PadPush = extern struct { ndim: u32, axis: u32, pad_l: u32, pad_r: u32, in_shape: [4]u32, fill_bits: u32, total: u32 };
+/// op53：单轴 slice forward。out = src[..., start:start+out_len, ...]。
+const SliceFwdPush = extern struct { ndim: u32, axis: u32, start: u32, in_shape: [4]u32, out_len: u32, total: u32 };
+/// op55：batched trans_b matmul。C[b]=A[b]@B[b]^T。A[b][M,K] B[b][N,K] C[b][M,N]。
+const MatMulBatchedTbPush = extern struct { batch: u32, M: u32, K: u32, N: u32 };
+/// op57：逐元素 exp。out = exp(x)。1 个 u32。
+const ExpPush = extern struct { n: u32 };
+/// op58：沿 axis 拼接。out = concat(a, b, axis)。11 个 u32。
+const ConcatPush = extern struct { ndim: u32, axis: u32, a_shape: [4]u32, b_shape: [4]u32, total: u32 };
+/// op59：沿 axis 反转。out = flip(src, axis)。7 个 u32。
+const FlipPush = extern struct { ndim: u32, axis: u32, shape: [4]u32, total: u32 };
+/// op47：conv_transpose1d 反向。mode 0=gx 1=gw 2=gb。11 u32，字段序与
+/// shaders/conv_t1d_bwd.comp 的 push 布局逐一对齐。
+const ConvT1dBwdPush = extern struct {
+    b: u32,
+    c_in: u32,
+    l: u32,
+    c_out: u32,
+    k: u32,
+    stride: u32,
+    padding: u32,
+    output_padding: u32,
+    dilation: u32,
+    l_out: u32,
+    mode: u32,
+};
 /// T18：GRU 单 kernel push constants（T 帧数、H 单向隐层；双向由 grid z
 /// 选择，fwd/rev 各自独立权重 buffer，一 dispatch 并行两方向）。
 const GruPush = extern struct { T: u32, H: u32 };
@@ -197,8 +248,12 @@ const GruPush = extern struct { T: u32, H: u32 };
 /// `kern.push_bytes` (matmul=16, elem=4, conv1d=40, conv_t1d=56, conv2d=56,
 /// conv_t2d=80) so the bytes pushed to the GPU are bit-identical to a
 /// single rvc_* call.
+// p0=C p1=P p2=mode p3=B —— 与 shaders/mul_bwd_bcast.comp 的 4 u32 对齐。
+const MulBwdBcastPush = extern struct { C: u32, P: u32, mode: u32, B: u32 };
 const BatchPush = extern union {
     matmul: MatMulPush,
+    splitk: SplitKPush,
+    reduce_slices: ReduceSlicesPush,
     elem: ElemPush,
     conv1d: Conv1dPush,
     conv1d_groups: Conv1dGroupsPush,
@@ -207,6 +262,7 @@ const BatchPush = extern union {
     conv2d: Conv2dPush,
     conv_t2d: ConvT2dPush,
     leaky: LeakyPush,
+    adamw: AdamWPush,
     norm: NormPush,
     softmax: SoftmaxPush,
     bias_add: BiasAddPush,
@@ -220,11 +276,26 @@ const BatchPush = extern union {
     reduce: ReducePush,
     leaky_bwd: LeakyBwdPush,
     activation_bwd: ActivationBwdPush,
+    gelu_bwd: ElemPush,
     activation_fwd: ActivationFwdPush,
     mul_bwd: MulBwdPush,
     slice_bwd: SliceBwdPush,
     gating_bwd: GatingBwdPush,
+    softmax_bwd: SoftmaxBwdPush,
+    layer_norm_bwd: LayerNormBwdPush,
+    deweight_norm_bwd: DeweightNormBwdPush,
+    conv_t1d_bwd: ConvT1dBwdPush,
+    permute: PermutePush,
+    bcast: BcastPush,
+    pad: PadPush,
+    slice_fwd: SliceFwdPush,
+    embed: EmbedPush,
+    matmul_batched_tb: MatMulBatchedTbPush,
     gru: GruPush,
+    exp: ExpPush,
+    concat: ConcatPush,
+    flip: FlipPush,
+    mul_bwd_bcast: MulBwdBcastPush,
 };
 
 /// One recorded dispatch in a batch: kernel + resolved buffer pointers +
@@ -233,7 +304,7 @@ const BatchPush = extern union {
 /// commit — matching single-call semantics.
 pub const BatchEntry = struct {
     kern: *const pipeline.Kernel,
-    bufs: [4]*const buffer.Buffer,
+    bufs: [5]*const buffer.Buffer,
     nbufs: u8,
     /// Binding index of the output (written) buffer — recorder's
     /// dependency tracker uses it to separate reads from writes.
@@ -244,7 +315,7 @@ pub const BatchEntry = struct {
     gz: u32,
     /// Per-binding byte offsets (T1.1 buffer subview); all-zero = whole
     /// buffer (default, zero regression). Passed to dispatchView.
-    view_offs: [4]usize = .{ 0, 0, 0, 0 },
+    view_offs: [5]usize = .{ 0, 0, 0, 0, 0 },
 };
 
 fn ceilDiv(a: u32, b: u32) u32 {
@@ -260,7 +331,7 @@ fn ceilDiv(a: u32, b: u32) u32 {
 /// tile) ≤ 点数 ≤ u32 max，恒在驱动组上限 2^32-1 内——故 guard 退化为
 /// 纯 u32 溢出防护（保护后面 @intCast 与 push 常量），实际分段与否由
 /// Python 侧 _GRID_POINTS_MAX=2^31（更保守，留 2x 余量）控制。
-const MAX_GRID_COUNT: u32 = 0xFFFF_FFFF; // 驱动 maxComputeWorkGroupCount（每分量）
+    // 设备网格上限改由 Context.maxWorkgroupCountMin() 提供（见 vk.zig）；不再硬编码 0xFFFF_FFFF。
 
 /// Pick the matmul tile edge (16/32/64) for a given shape. The shader's
 /// workgroup is fixed at 256 threads with TILE/16 register blocking per
@@ -398,6 +469,8 @@ pub const SubBlock = struct { chunk: u32, offset: usize, size: usize };
 pub const Engine = struct {
     ctx: vk.Context,
     kern_matmul16: pipeline.Kernel, // TILE=16 (small shapes)
+    kern_matmul_splitk: pipeline.Kernel, // split-K matmul (batch linearity)
+    kern_reduce_slices: pipeline.Kernel, // split-K reduction
     kern_matmul32: pipeline.Kernel, // TILE=32 (mid shapes)
     kern_matmul64: pipeline.Kernel, // TILE=64 (large shapes, 4x4 block)
     kern_matmul_f16_16: pipeline.Kernel, // f16 A/B TILE=16 (experiment P1-4)
@@ -418,6 +491,9 @@ pub const Engine = struct {
     kern_conv_t2d16: pipeline.Kernel, // conv_t2d TILE=16
     kern_conv_t2d32: pipeline.Kernel, // conv_t2d TILE=32
     kern_conv_t2d64: pipeline.Kernel, // conv_t2d TILE=64 (4x4 block)
+    kern_conv_t2d16wt: pipeline.Kernel, // conv_t2d TILE=16，权重预转置 [Kdim][C_out]
+    kern_conv_t2d32wt: pipeline.Kernel, // conv_t2d TILE=32，同上
+    kern_conv_t2d64wt: pipeline.Kernel, // conv_t2d TILE=64，同上
     kern_im2col_1d: pipeline.Kernel, // 阶段E(C3)：GPU im2col（conv1d 组装）
     kern_im2col_2d: pipeline.Kernel, // 阶段E(C3 v2)：GPU im2col 2D（conv2d 组装）
     kern_conv2d16: pipeline.Kernel, // conv2d TILE=16
@@ -436,11 +512,33 @@ pub const Engine = struct {
     kern_sub_inplace: pipeline.Kernel,  // T4-2 AdamW: a[i]-=b[i]
     kern_add_const: pipeline.Kernel,    // T4-2 AdamW: a[i]+=s
     kern_mul_buf_scalar: pipeline.Kernel, // T4-2 AdamW: a[i]*=b[0]
+    kern_div_inplace: pipeline.Kernel,   // AdamW bit-exact: a[i]/=b[i]
+    kern_div_buf_scalar: pipeline.Kernel, // AdamW bit-exact: a[i]/=b[0]
+    kern_adamw_fused: pipeline.Kernel, // fused AdamW: p/m/v in one dispatch
+    kern_mul_bwd_bcast: pipeline.Kernel, // op62 fused mul broadcast backward
+    kern_nsf_act_bwd: pipeline.Kernel, // op63 fused NSF tanh*sig backward
     kern_copy: pipeline.Kernel,
+    kern_copy_add: pipeline.Kernel,
     kern_layernorm: pipeline.Kernel,
     kern_softmax: pipeline.Kernel,
+    kern_softmax_bwd: pipeline.Kernel, // op46 softmax backward (per-row)
+    kern_layer_norm_bwd: pipeline.Kernel, // op45 layer_norm backward (gx/gg/gb) [f64 pairwise]
+    kern_layer_norm_bwd_f32: pipeline.Kernel, // op45 f32 变体（RVC_TRAIN_BWD_F64=0）
+    kern_deweight_norm_bwd: pipeline.Kernel, // op48 deweight_norm backward (gv/gg) [f64]
+    kern_deweight_norm_bwd_f32: pipeline.Kernel, // op48 f32 变体（RVC_TRAIN_BWD_F64=0）
+    kern_conv_t1d_bwd: pipeline.Kernel, // op47 conv_transpose1d backward (gx/gw/gb)
+    kern_permute: pipeline.Kernel, // op49 N-D permute (general, <=4D)
+    kern_bcast_add: pipeline.Kernel, // op50 broadcast add
+    kern_bcast_mul: pipeline.Kernel, // op51 broadcast mul
+    kern_pad: pipeline.Kernel, // op52 single-axis constant pad
+    kern_slice_fwd: pipeline.Kernel, // op53 single-axis slice forward
+    kern_matmul_batched_tb: pipeline.Kernel, // op55 batched trans_b matmul
+    kern_exp: pipeline.Kernel, // op57 elementwise exp
+    kern_concat: pipeline.Kernel, // op58 concat along axis
+    kern_flip: pipeline.Kernel, // op59 flip along axis
     kern_rmsnorm: pipeline.Kernel,
     kern_gelu: pipeline.Kernel,
+    kern_gelu_bwd: pipeline.Kernel, // op56 GELU backward (erf exact, matches fwd)
     kern_bias_add: pipeline.Kernel,
     kern_attn_qk: pipeline.Kernel,
     kern_attn_sv: pipeline.Kernel,
@@ -492,6 +590,10 @@ pub const Engine = struct {
         const pcache = try loadPipelineCache(ctx.device);
         errdefer vk.c.vkDestroyPipelineCache(ctx.device, pcache, null);
 
+        var kmsk = try pipeline.Kernel.init(&ctx, &shaders.matmul_splitk, 3, @sizeOf(SplitKPush), pcache);
+        errdefer kmsk.deinit();
+        var krs = try pipeline.Kernel.init(&ctx, &shaders.reduce_slices, 2, @sizeOf(ReduceSlicesPush), pcache);
+        errdefer krs.deinit();
         var km16 = try pipeline.Kernel.init(&ctx, &shaders.matmul16, 3, @sizeOf(MatMulPush), pcache);
         errdefer km16.deinit();
         var km32 = try pipeline.Kernel.init(&ctx, &shaders.matmul32, 3, @sizeOf(MatMulPush), pcache);
@@ -540,6 +642,13 @@ pub const Engine = struct {
         errdefer kt2_32.deinit();
         var kt2_64 = try pipeline.Kernel.init(&ctx, &shaders.conv_t2d64, 4, @sizeOf(ConvT2dPush), pcache);
         errdefer kt2_64.deinit();
+        // P12：权重预转置（[Kdim][C_out]）变体，归约顺序不变、输出逐位一致。
+        var kt2_16wt = try pipeline.Kernel.init(&ctx, &shaders.conv_t2d16wt, 4, @sizeOf(ConvT2dPush), pcache);
+        errdefer kt2_16wt.deinit();
+        var kt2_32wt = try pipeline.Kernel.init(&ctx, &shaders.conv_t2d32wt, 4, @sizeOf(ConvT2dPush), pcache);
+        errdefer kt2_32wt.deinit();
+        var kt2_64wt = try pipeline.Kernel.init(&ctx, &shaders.conv_t2d64wt, 4, @sizeOf(ConvT2dPush), pcache);
+        errdefer kt2_64wt.deinit();
         var kim = try pipeline.Kernel.init(&ctx, &shaders.im2col_1d, 2, @sizeOf(Im2col1dPush), pcache);
         errdefer kim.deinit();
         var kim2 = try pipeline.Kernel.init(&ctx, &shaders.im2col_2d, 2, @sizeOf(Im2col2dPush), pcache);
@@ -572,16 +681,57 @@ pub const Engine = struct {
         errdefer kac.deinit();
         var kmbs = try pipeline.Kernel.init(&ctx, &shaders.mul_buf_scalar, 2, @sizeOf(ElemPush), pcache);
         errdefer kmbs.deinit();
+        var kdvi = try pipeline.Kernel.init(&ctx, &shaders.div_inplace, 2, @sizeOf(ElemPush), pcache);
+        errdefer kdvi.deinit();
+        var kdvs = try pipeline.Kernel.init(&ctx, &shaders.div_buf_scalar, 2, @sizeOf(ElemPush), pcache);
+        var kadam = try pipeline.Kernel.init(&ctx, &shaders.adamw_fused, 4, @sizeOf(AdamWPush), pcache);
+        const kmbb = try pipeline.Kernel.init(&ctx, &shaders.mul_bwd_bcast, 4, @sizeOf(MulBwdBcastPush), pcache);
+        const knab = try pipeline.Kernel.init(&ctx, &shaders.nsf_act_bwd, 5, 8, pcache);
+        errdefer kadam.deinit();
+        errdefer kdvs.deinit();
         var kcp = try pipeline.Kernel.init(&ctx, &shaders.copy, 2, @sizeOf(ElemPush), pcache);
+const kcpa = try pipeline.Kernel.init(&ctx, &shaders.copy_add, 3, @sizeOf(ElemPush), pcache);
         errdefer kcp.deinit();
         var kl = try pipeline.Kernel.init(&ctx, &shaders.layernorm, 4, @sizeOf(NormPush), pcache);
         errdefer kl.deinit();
         var ks = try pipeline.Kernel.init(&ctx, &shaders.softmax, 2, @sizeOf(SoftmaxPush), pcache);
         errdefer ks.deinit();
+        var ksfb = try pipeline.Kernel.init(&ctx, &shaders.softmax_bwd, 3, @sizeOf(SoftmaxBwdPush), pcache);
+        errdefer ksfb.deinit();
+        var klnb = try pipeline.Kernel.init(&ctx, &shaders.layer_norm_bwd, 4, @sizeOf(LayerNormBwdPush), pcache);
+        errdefer klnb.deinit();
+        var klnbf = try pipeline.Kernel.init(&ctx, &shaders.layer_norm_bwd_f32, 4, @sizeOf(LayerNormBwdPush), pcache);
+        errdefer klnbf.deinit();
+        var kdwn = try pipeline.Kernel.init(&ctx, &shaders.deweight_norm_bwd, 4, @sizeOf(DeweightNormBwdPush), pcache);
+        errdefer kdwn.deinit();
+        var kdwnf = try pipeline.Kernel.init(&ctx, &shaders.deweight_norm_bwd_f32, 4, @sizeOf(DeweightNormBwdPush), pcache);
+        errdefer kdwnf.deinit();
+        var kctb = try pipeline.Kernel.init(&ctx, &shaders.conv_t1d_bwd, 4, @sizeOf(ConvT1dBwdPush), pcache);
+        errdefer kctb.deinit();
+        var kpm = try pipeline.Kernel.init(&ctx, &shaders.permute, 2, @sizeOf(PermutePush), pcache);
+        errdefer kpm.deinit();
+        var kbca = try pipeline.Kernel.init(&ctx, &shaders.bcast_add, 3, @sizeOf(BcastPush), pcache);
+        errdefer kbca.deinit();
+        var kbcm = try pipeline.Kernel.init(&ctx, &shaders.bcast_mul, 3, @sizeOf(BcastPush), pcache);
+        errdefer kbcm.deinit();
+        var kpd = try pipeline.Kernel.init(&ctx, &shaders.pad, 2, @sizeOf(PadPush), pcache);
+        errdefer kpd.deinit();
+        var ksf = try pipeline.Kernel.init(&ctx, &shaders.slice_fwd, 2, @sizeOf(SliceFwdPush), pcache);
+        errdefer ksf.deinit();
+        var kmbt = try pipeline.Kernel.init(&ctx, &shaders.matmul_batched_tb, 3, @sizeOf(MatMulBatchedTbPush), pcache);
+        errdefer kmbt.deinit();
+        var kexp = try pipeline.Kernel.init(&ctx, &shaders.exp, 2, @sizeOf(ExpPush), pcache);
+        errdefer kexp.deinit();
+        var kcat = try pipeline.Kernel.init(&ctx, &shaders.concat, 3, @sizeOf(ConcatPush), pcache);
+        errdefer kcat.deinit();
+        var kflip = try pipeline.Kernel.init(&ctx, &shaders.flip, 2, @sizeOf(FlipPush), pcache);
+        errdefer kflip.deinit();
         var krn = try pipeline.Kernel.init(&ctx, &shaders.rmsnorm, 3, @sizeOf(NormPush), pcache);
         errdefer krn.deinit();
         var kg = try pipeline.Kernel.init(&ctx, &shaders.gelu, 1, @sizeOf(ElemPush), pcache);
         errdefer kg.deinit();
+        var kgelu_b = try pipeline.Kernel.init(&ctx, &shaders.gelu_bwd, 3, @sizeOf(ElemPush), pcache);
+        errdefer kgelu_b.deinit();
         var kba = try pipeline.Kernel.init(&ctx, &shaders.bias_add, 3, @sizeOf(BiasAddPush), pcache);
         errdefer kba.deinit();
         var kaq = try pipeline.Kernel.init(&ctx, &shaders.attn_qk, 3, @sizeOf(AttnPush), pcache);
@@ -629,6 +779,8 @@ pub const Engine = struct {
         eng.* = .{
             .ctx = ctx,
             .kern_matmul16 = km16,
+            .kern_matmul_splitk = kmsk,
+            .kern_reduce_slices = krs,
             .kern_matmul32 = km32,
             .kern_matmul64 = km64,
             .kern_matmul_f16_16 = kmf16_16,
@@ -649,6 +801,9 @@ pub const Engine = struct {
             .kern_conv_t2d16 = kt2_16,
             .kern_conv_t2d32 = kt2_32,
             .kern_conv_t2d64 = kt2_64,
+            .kern_conv_t2d16wt = kt2_16wt,
+            .kern_conv_t2d32wt = kt2_32wt,
+            .kern_conv_t2d64wt = kt2_64wt,
             .kern_im2col_1d = kim,
             .kern_im2col_2d = kim2,
             .kern_conv2d16 = kc2_16,
@@ -667,11 +822,33 @@ pub const Engine = struct {
             .kern_sub_inplace = ksb,
             .kern_add_const = kac,
             .kern_mul_buf_scalar = kmbs,
+            .kern_div_inplace = kdvi,
+            .kern_div_buf_scalar = kdvs,
+            .kern_adamw_fused = kadam,
+            .kern_mul_bwd_bcast = kmbb,
+            .kern_nsf_act_bwd = knab,
             .kern_copy = kcp,
+            .kern_copy_add = kcpa,
             .kern_layernorm = kl,
             .kern_softmax = ks,
+            .kern_softmax_bwd = ksfb,
+            .kern_layer_norm_bwd = klnb,
+            .kern_layer_norm_bwd_f32 = klnbf,
+            .kern_deweight_norm_bwd = kdwn,
+            .kern_deweight_norm_bwd_f32 = kdwnf,
+            .kern_conv_t1d_bwd = kctb,
+            .kern_permute = kpm,
+            .kern_bcast_add = kbca,
+            .kern_bcast_mul = kbcm,
+            .kern_pad = kpd,
+            .kern_slice_fwd = ksf,
+            .kern_matmul_batched_tb = kmbt,
+            .kern_exp = kexp,
+            .kern_concat = kcat,
+            .kern_flip = kflip,
             .kern_rmsnorm = krn,
             .kern_gelu = kg,
+            .kern_gelu_bwd = kgelu_b,
             .kern_bias_add = kba,
             .kern_attn_qk = kaq,
             .kern_attn_sv = kas,
@@ -699,6 +876,26 @@ pub const Engine = struct {
             .bias_zero = null,
         };
         return eng;
+    }
+
+    /// 设备三维网格上限 min（来自 VkPhysicalDeviceLimits，替代硬编码 0xFFFF_FFFF）。
+    pub fn maxGridCount(self: *const Engine) u32 {
+        return self.ctx.maxWorkgroupCountMin();
+    }
+    pub fn maxGridCountX(self: *const Engine) u32 {
+        return self.ctx.maxWorkgroupCountX();
+    }
+    pub fn maxGridCountY(self: *const Engine) u32 {
+        return self.ctx.maxWorkgroupCountY();
+    }
+    pub fn maxGridCountZ(self: *const Engine) u32 {
+        return self.ctx.maxWorkgroupCountZ();
+    }
+    pub fn maxWorkgroupInvocations(self: *const Engine) u32 {
+        return self.ctx.maxWorkgroupInvocations();
+    }
+    pub fn maxSharedMemorySize(self: *const Engine) u32 {
+        return self.ctx.maxSharedMemorySize();
     }
 
     pub fn destroy(self: *Engine) void {
@@ -743,12 +940,34 @@ pub const Engine = struct {
         self.kern_attn_qk.deinit();
         self.kern_bias_add.deinit();
         self.kern_gelu.deinit();
+        self.kern_gelu_bwd.deinit();
         self.kern_rmsnorm.deinit();
         self.kern_softmax.deinit();
+        self.kern_softmax_bwd.deinit();
+        self.kern_layer_norm_bwd.deinit();
+        self.kern_layer_norm_bwd_f32.deinit();
+        self.kern_deweight_norm_bwd.deinit();
+        self.kern_deweight_norm_bwd_f32.deinit();
+        self.kern_conv_t1d_bwd.deinit();
+        self.kern_permute.deinit();
+        self.kern_bcast_add.deinit();
+        self.kern_bcast_mul.deinit();
+        self.kern_pad.deinit();
+        self.kern_slice_fwd.deinit();
+        self.kern_matmul_batched_tb.deinit();
+        self.kern_exp.deinit();
+        self.kern_concat.deinit();
+        self.kern_flip.deinit();
         self.kern_layernorm.deinit();
         self.kern_copy.deinit();
+        self.kern_copy_add.deinit();
         self.kern_leaky_relu.deinit();
         self.kern_mul_buf_scalar.deinit();
+        self.kern_div_inplace.deinit();
+        self.kern_div_buf_scalar.deinit();
+        self.kern_adamw_fused.deinit();
+        self.kern_mul_bwd_bcast.deinit();
+        self.kern_nsf_act_bwd.deinit();
         self.kern_add_const.deinit();
         self.kern_sub_inplace.deinit();
         self.kern_madd_const.deinit();
@@ -768,6 +987,9 @@ pub const Engine = struct {
         self.kern_conv_t1d32.deinit();
         self.kern_conv_t1d16.deinit();
         self.kern_conv_t2d64.deinit();
+        self.kern_conv_t2d64wt.deinit();
+        self.kern_conv_t2d32wt.deinit();
+        self.kern_conv_t2d16wt.deinit();
         self.kern_im2col_1d.deinit();
         self.kern_im2col_2d.deinit();
         self.kern_conv_t2d32.deinit();
@@ -781,6 +1003,8 @@ pub const Engine = struct {
         self.kern_mul.deinit();
         self.kern_add.deinit();
         self.kern_matmul16.deinit();
+        self.kern_matmul_splitk.deinit();
+        self.kern_reduce_slices.deinit();
         self.kern_matmul32.deinit();
         self.kern_matmul64.deinit();
         self.kern_matmul_f16_16.deinit();
@@ -1018,7 +1242,21 @@ pub const Engine = struct {
         );
 
         // Try the full size, then halve on failure (driver memory pressure).
+        // 2026-11-11: 先检查 maxMemoryAllocationSize。超过它 vkAllocateMemory
+        // 必然返回 OOM，与「碎片/总量不足」无法区分，日志里要分开。
         while (true) {
+            if (self.ctx.max_memory_allocation_size != 0 and
+                size > self.ctx.max_memory_allocation_size)
+            {
+                std.debug.print(
+                    "[mem] subchunk {d} B > maxMemoryAllocationSize {d} B, halving\n",
+                    .{ size, self.ctx.max_memory_allocation_size },
+                );
+                if (size <= @max(min_bytes, 64 * 1024 * 1024)) break;
+                size = @max(size / 2, min_bytes);
+                mai.allocationSize = size;
+                continue;
+            }
             var memory: vk.c.VkDeviceMemory = null;
             const rc = vk.c.vkAllocateMemory(self.ctx.device, &mai, null, &memory);
             if (rc == vk.c.VK_SUCCESS) {
@@ -1508,6 +1746,8 @@ pub const Engine = struct {
     /// H_out = (OH-1)*sh - 2*ph + KH + opad_h；W_out = (OW-1)*sw - 2*pw + KW + opad_w。
     /// 由调用方传入 h_out/w_out（Python 侧 opad 计算后给出），engine 校验其与
     /// 公式一致 + opad ∈ [0, stride)（蓝图 §3 门禁，否则回退 numpy）。dilation=1。
+    /// `wt = true` 表示 w 已被调用方预转置成 [C_in*KH*KW, C_out] 连续布局
+    /// （P12 实验路径，归约顺序不变 → 与默认布局逐位一致）。
     pub fn convTranspose2d(
         self: *Engine,
         x: u64,
@@ -1529,6 +1769,7 @@ pub const Engine = struct {
         opad_w: u32,
         h_out: u32,
         w_out: u32,
+        wt: bool,
     ) !void {
         if (B == 0 or c_in == 0 or oh == 0 or ow == 0 or c_out == 0 or kh == 0 or kw == 0 or sh == 0 or sw == 0)
             return error.InvalidDimensions;
@@ -1586,7 +1827,11 @@ pub const Engine = struct {
         // gy=Co 瓦片、gz=batch（shader 用 gl_WorkGroupID 寻址）。
         const lout32: u32 = @intCast(l_out);
         const tile: u32 = pickConvT2dTile(c_out, lout32);
-        const kern = switch (tile) {
+        const kern = if (wt) switch (tile) {
+            16 => &self.kern_conv_t2d16wt,
+            32 => &self.kern_conv_t2d32wt,
+            else => &self.kern_conv_t2d64wt,
+        } else switch (tile) {
             16 => &self.kern_conv_t2d16,
             32 => &self.kern_conv_t2d32,
             else => &self.kern_conv_t2d64,
@@ -1695,6 +1940,23 @@ pub const Engine = struct {
         try self.rec.endAndSubmit();
     }
 
+    /// op54：embedding 查表（batch）。a=ids（int32 当 f32 槽位）b=table p9=out；
+    /// p0=n（ids 元素数）p1=table_rows p2=emb_dim。纯 gather，bit-exact。
+    pub fn batchAddEmbed(self: *Engine, ids: u64, table: u64, out: u64, n: u32, table_rows: u32, emb_dim: u32) !void {
+        if (n == 0 or table_rows == 0 or emb_dim == 0) return error.InvalidDimensions;
+        const IDS = try self.getBuf(ids);
+        const T = try self.getBuf(table);
+        const O = try self.getBuf(out);
+        if (IDS.bytes < @as(u64, n) * 4) return error.BufferTooSmall;
+        if (T.bytes < @as(u64, table_rows) * emb_dim * 4) return error.BufferTooSmall;
+        if (O.bytes < @as(u64, n) * emb_dim * 4) return error.BufferTooSmall;
+        const total: u64 = @as(u64, n) * emb_dim;
+        if (total > std.math.maxInt(u32)) return error.DimensionsTooLarge;
+        const push = EmbedPush{ .n = n, .emb_dim = emb_dim };
+        const bufs = [_]*const buffer.Buffer{ IDS, T, O };
+        try self.batchAppend(&self.kern_embed, &bufs, @intCast(bufs.len - 1), .{ .embed = push }, ceilDiv(@intCast(total), 256), 1, 1);
+    }
+
     /// P15b: out[C, 2H-1, 2W-1] = stride-2 zero insertion of x[C, H, W]:
     /// out[c,i,j] = (i%2==0 && j%2==0) ? x[c,i/2,j/2] : 0.0. Bit-identical
     /// to the host `np.zeros + [::2,::2]=x` recipe, so feeding the result
@@ -1725,7 +1987,7 @@ pub const Engine = struct {
     /// 256 threads; `cols` of any size handled by strided loops.
     pub fn layernorm(self: *Engine, x: u64, gamma: u64, beta: u64, out: u64, rows: u32, cols: u32, eps: f64) !void {
         if (rows == 0 or cols == 0) return error.InvalidDimensions;
-        if (rows > MAX_GRID_COUNT) return error.DimensionsTooLarge; // gy：驱动上限 2^32-1（D2，rows u32 恒满足）
+        if (rows > self.maxGridCount()) return error.DimensionsTooLarge; // gy：按设备 maxComputeWorkGroupCount
         const X = try self.getBuf(x);
         const G = try self.getBuf(gamma);
         const Bt = try self.getBuf(beta);
@@ -1744,7 +2006,7 @@ pub const Engine = struct {
     /// Per-row softmax over `cols` floats (numerically stable: exp(x-max)).
     pub fn softmax(self: *Engine, x: u64, out: u64, rows: u32, cols: u32) !void {
         if (rows == 0 or cols == 0) return error.InvalidDimensions;
-        if (rows > MAX_GRID_COUNT) return error.DimensionsTooLarge; // gy：驱动上限 2^32-1（D2）
+        if (rows > self.maxGridCount()) return error.DimensionsTooLarge; // gy：按设备 maxComputeWorkGroupCount
         const X = try self.getBuf(x);
         const O = try self.getBuf(out);
         if (X.bytes < @as(u64, rows) * cols * 4 or O.bytes < @as(u64, rows) * cols * 4)
@@ -1760,7 +2022,7 @@ pub const Engine = struct {
     /// Per-row RMSNorm over `cols` floats: out = x/sqrt(mean(x^2)+eps)*gamma.
     pub fn rmsnorm(self: *Engine, x: u64, gamma: u64, out: u64, rows: u32, cols: u32, eps: f64) !void {
         if (rows == 0 or cols == 0) return error.InvalidDimensions;
-        if (rows > MAX_GRID_COUNT) return error.DimensionsTooLarge; // gy：驱动上限 2^32-1（D2）
+        if (rows > self.maxGridCount()) return error.DimensionsTooLarge; // gy：按设备 maxComputeWorkGroupCount
         const X = try self.getBuf(x);
         const G = try self.getBuf(gamma);
         const O = try self.getBuf(out);
@@ -1815,7 +2077,7 @@ pub const Engine = struct {
         gz: u32,
         view_offs: ?[]const usize,
     ) !void {
-        if (bufs.len > 4) return error.TooManyBindings;
+        if (bufs.len > 5) return error.TooManyBindings;
         if (view_offs) |vo| {
             if (vo.len != bufs.len) return error.TooManyBindings;
         }
@@ -1861,6 +2123,28 @@ pub const Engine = struct {
             else => &self.kern_matmul64,
         };
         try self.batchAppend(kern, &bufs, @intCast(bufs.len - 1), .{ .matmul = push }, ceilDiv(n, tile), ceilDiv(m, tile), 1);
+    }
+
+    /// split-K matmul: C[M,N]=A[M,K]@B[K,N]. Two dispatches in one batch:
+    /// partial[splitk,M,N] then reduce to out C. splitk from p (host-tunable).
+    pub fn batchAddMatmulSplitK(self: *Engine, a: u64, b: u64, c: u64, partial: u64,
+                                m: u32, k: u32, n: u32, splitk: u32) !void {
+        if (m == 0 or k == 0 or n == 0 or splitk == 0) return error.InvalidDimensions;
+        const A = try self.getBuf(a);
+        const B = try self.getBuf(b);
+        const C = try self.getBuf(c);
+        const P = try self.getBuf(partial);
+        const ntot: u64 = @as(u64, m) * n;
+        if (A.bytes < @as(u64, m) * k * 4 or B.bytes < @as(u64, k) * n * 4) return error.BufferTooSmall;
+        if (P.bytes < @as(u64, splitk) * ntot * 4 or C.bytes < ntot * 4) return error.BufferTooSmall;
+        const sk_push = SplitKPush{ .m = m, .k = k, .n = n, .splitk = splitk };
+        const ab = [_]*const buffer.Buffer{ A, B, P };
+        try self.batchAppend(&self.kern_matmul_splitk, &ab, 2, .{ .splitk = sk_push },
+                             ceilDiv(n, 16), ceilDiv(m, 16), splitk);
+        const rs_push = ReduceSlicesPush{ .ntot = @intCast(ntot), .splitk = splitk };
+        const rb = [_]*const buffer.Buffer{ P, C };
+        try self.batchAppend(&self.kern_reduce_slices, &rb, 1, .{ .reduce_slices = rs_push },
+                             ceilDiv(@intCast(ntot), 256), 1, 1);
     }
 
     /// Record conv1d (same semantics/validation as `conv1d`). `b == 0`
@@ -1991,6 +2275,7 @@ pub const Engine = struct {
     /// mode 0=gx 1=gw 2=gb（BatchEntry 绑定上限 4，三次调用由调用方发出）。
     /// dilation 通用（J24：dec/enc dilated conv1d bp）；对称 pad_l。
     /// 数值口径同 conv1d_backward（引擎 f32）。
+
     pub fn batchAddConv1dGroupsBwdMode(
         self: *Engine,
         x: u64,
@@ -2626,6 +2911,80 @@ pub const Engine = struct {
         try self.batchAppend(&self.kern_mul_buf_scalar, &bufs, 0, .{ .elem = push }, ceilDiv(n, 256), 1, 1);
     }
 
+    /// Fused AdamW: p/m/v updated in one dispatch (replaces 14 ops).
+
+    /// op62: fused mul backward with broadcast b=[1,1,P].
+    /// ga = go*b (elementwise), gb[p] = sum_c go[c,p]*a[c,p].
+    /// op63: fused NSF tanh*sig backward. go(inout)=g_slt, out3=g_sls.
+    pub fn batchAddNsfActBwd(self: *Engine, go: u64, tv: u64, sv: u64, ga: u64, gb: u64, n: u32) !void {
+        if (n == 0) return error.InvalidDimensions;
+        const G = try self.getBuf(go); const T = try self.getBuf(tv); const S = try self.getBuf(sv);
+        const GA = try self.getBuf(ga); const GB = try self.getBuf(gb);
+        if (G.bytes < @as(u64,n)*4 or T.bytes < @as(u64,n)*4 or S.bytes < @as(u64,n)*4 or GA.bytes < @as(u64,n)*4 or GB.bytes < @as(u64,n)*4) return error.BufferTooSmall;
+        const bufs = [_]*const buffer.Buffer{ G, T, S, GA, GB };
+        try self.batchAppend(&self.kern_nsf_act_bwd, &bufs, 3, .{ .leaky_bwd = .{ .n = n, .slope_bits = 0 } }, ceilDiv(n,256), 1, 1);
+    }
+    /// B 维修复（J29）：mode0 全等 [B,C,P] 的 gb 需 B*C*P；mode1/2 的
+    /// gb 仍 [P]/[C]（跨 b 归约），但 go/a 读取必须遍历全部 batch。
+    pub fn batchAddMulBwdBcast(self: *Engine, go: u64, a: u64, b: u64, gb: u64, C: u32, P: u32, mode: u32, Nb: u32) !void {
+        if (C == 0 or P == 0 or Nb == 0) return error.InvalidDimensions;
+        const GO = try self.getBuf(go); const A = try self.getBuf(a); const B = try self.getBuf(b);
+        const GB = try self.getBuf(gb);
+        const all = @as(u64, Nb) * C * P;
+        const gb_n = if (mode == 0) all else if (mode == 1) P else C;
+        if (GO.bytes < all*4 or A.bytes < all*4 or B.bytes < @as(u64,P)*4 or GB.bytes < @as(u64,gb_n)*4) return error.BufferTooSmall;
+        // ga written in-place into GO (write_idx=0); gb is binding 3 output.
+        const bufs = [_]*const buffer.Buffer{ GO, A, B, GB };
+        const grid = if (mode == 0) ceilDiv(@as(u32,@intCast(all)),64) else if (mode == 1) P else C;
+        try self.batchAppend(&self.kern_mul_bwd_bcast, &bufs, 3, .{ .mul_bwd_bcast = .{ .C = C, .P = P, .mode = mode, .B = Nb } }, grid, 1, 1);
+    }
+    pub fn batchAddAdamWFused(
+        self: *Engine,
+        p: u64, m: u64, v: u64, g: u64, n: u32,
+        wd_f: f32, b1: f32, b2: f32, c1: f32, c2: f32,
+        inv_b2c: f32, eps: f32, coef: f32,
+    ) !void {
+        if (n == 0) return error.InvalidDimensions;
+        if (@as(u64, n) > (1 << 40)) return error.DimensionsTooLarge;
+        const P = try self.getBuf(p);
+        const M = try self.getBuf(m);
+        const V = try self.getBuf(v);
+        const G = try self.getBuf(g);
+        if (P.bytes < n * 4 or M.bytes < n * 4 or V.bytes < n * 4 or G.bytes < n * 4)
+            return error.BufferTooSmall;
+        const push = AdamWPush{
+            .n = n, .wd_f = wd_f, .b1 = b1, .b2 = b2, .c1 = c1, .c2 = c2,
+            .inv_b2c = inv_b2c, .eps = eps, .coef = coef,
+        };
+        const bufs = [_]*const buffer.Buffer{ P, M, V, G };
+        try self.batchAppend(&self.kern_adamw_fused, &bufs, 0, .{ .adamw = push }, ceilDiv(n, 256), 1, 1);
+    }
+
+    /// AdamW bit-exact: in-place elementwise divide a = a / b (flat over n floats).
+    /// 复现 numpy 的 f32 真除（非乘倒数），用于 AdamW 图化 bit-exact。
+    pub fn batchAddDivInplace(self: *Engine, a: u64, b: u64, n: u32) !void {
+        if (n == 0) return error.InvalidDimensions;
+        if (@as(u64, n) > (1 << 40)) return error.DimensionsTooLarge;
+        const A = try self.getBuf(a);
+        const B = try self.getBuf(b);
+        if (A.bytes < n * 4 or B.bytes < n * 4) return error.BufferTooSmall;
+        const push = ElemPush{ .n = n };
+        const bufs = [_]*const buffer.Buffer{ A, B };
+        try self.batchAppend(&self.kern_div_inplace, &bufs, 0, .{ .elem = push }, ceilDiv(n, 256), 1, 1);
+    }
+
+    /// AdamW bit-exact: in-place divide by scalar-from-buffer a = a / b[0].
+    pub fn batchAddDivBufScalar(self: *Engine, a: u64, b: u64, n: u32) !void {
+        if (n == 0) return error.InvalidDimensions;
+        if (@as(u64, n) > (1 << 40)) return error.DimensionsTooLarge;
+        const A = try self.getBuf(a);
+        const B = try self.getBuf(b);
+        if (A.bytes < n * 4 or B.bytes < 4) return error.BufferTooSmall;
+        const push = ElemPush{ .n = n };
+        const bufs = [_]*const buffer.Buffer{ A, B };
+        try self.batchAppend(&self.kern_div_buf_scalar, &bufs, 0, .{ .elem = push }, ceilDiv(n, 256), 1, 1);
+    }
+
     /// Record in-place LeakyReLU over n floats (same semantics/validation
     /// as `leakyRelu`). `slope` is the f32 negative slope (e.g. 0.1).
     pub fn batchAddLeakyRelu(self: *Engine, a: u64, n: u32, slope: f32) !void {
@@ -2650,6 +3009,20 @@ pub const Engine = struct {
         const bufs = [_]*const buffer.Buffer{ D, S };
         // In-place-style: the FIRST binding (dst) is the output.
         try self.batchAppend(&self.kern_copy, &bufs, 0, .{ .elem = push }, ceilDiv(n, 256), 1, 1);
+    }
+
+    /// Fused copy + add: dst = src + other (bit-exact vs copy+add_inplace).
+    pub fn batchAddCopyAdd(self: *Engine, dst: u64, src: u64, other: u64, n: u32) !void {
+        if (n == 0) return error.InvalidDimensions;
+        const D = try self.getBuf(dst);
+        const S = try self.getBuf(src);
+        const O = try self.getBuf(other);
+        if (D.bytes < n * 4 or S.bytes < n * 4 or O.bytes < n * 4)
+            return error.BufferTooSmall;
+        const push = ElemPush{ .n = n };
+        const bufs = [_]*const buffer.Buffer{ D, S, O };
+        try self.batchAppend(&self.kern_copy_add, &bufs, 0, .{ .elem = push },
+                             ceilDiv(n, 256), 1, 1);
     }
 
     /// T1.1 elementwise 分段版：copy 的子段 —— dst[off..off+n) = src[off..off+n)
@@ -2733,6 +3106,286 @@ pub const Engine = struct {
         const bufs = [_]*const buffer.Buffer{ X, O };
         const gy = @min(rows, 65535);
         try self.batchAppend(&self.kern_softmax, &bufs, @intCast(bufs.len - 1), .{ .softmax = push }, 1, gy, ceilDiv(rows, 65535));
+    }
+
+    /// op46：softmax 反向（按行）out = y * (go - sum(go*y))。
+    /// a=go b=y c=out（三 buffer），rows/cols 与 softmax 前向同布局。
+    pub fn batchAddSoftmaxBwd(self: *Engine, go: u64, y: u64, out: u64, rows: u32, cols: u32) !void {
+        if (rows == 0 or cols == 0) return error.InvalidDimensions;
+        const GO = try self.getBuf(go);
+        const Y = try self.getBuf(y);
+        const O = try self.getBuf(out);
+        if (GO.bytes < @as(u64, rows) * cols * 4 or Y.bytes < @as(u64, rows) * cols * 4 or O.bytes < @as(u64, rows) * cols * 4)
+            return error.BufferTooSmall;
+        const push = SoftmaxBwdPush{ .rows = rows, .cols = cols };
+        const bufs = [_]*const buffer.Buffer{ GO, Y, O };
+        const gy = @min(rows, 65535);
+        try self.batchAppend(&self.kern_softmax_bwd, &bufs, @intCast(bufs.len - 1), .{ .softmax_bwd = push }, 1, gy, ceilDiv(rows, 65535));
+    }
+
+    /// op45：layer_norm 反向。a=go b=x c=gamma；p0=rows p1=cols p2=eps(f32 位)
+    /// p3=mode(0=gx 1=ggamma 2=gbeta)，输出走 p9。
+    /// mode0 输出 gx[rows,cols]；mode1/2 输出 [cols]。
+    pub fn batchAddLayerNormBwd(self: *Engine, go: u64, x: u64, gamma: u64, out: u64, rows: u32, cols: u32, eps_bits: u32, mode: u32, use_f32: bool) !void {
+        if (rows == 0 or cols == 0) return error.InvalidDimensions;
+        if (mode > 2) return error.InvalidDimensions;
+        const GO = try self.getBuf(go);
+        const X = try self.getBuf(x);
+        const G = try self.getBuf(gamma);
+        const O = try self.getBuf(out);
+        if (GO.bytes < @as(u64, rows) * cols * 4 or X.bytes < @as(u64, rows) * cols * 4)
+            return error.BufferTooSmall;
+        if (G.bytes < cols * 4) return error.BufferTooSmall;
+        if (mode == 0) {
+            if (O.bytes < @as(u64, rows) * cols * 4) return error.BufferTooSmall;
+        } else {
+            if (O.bytes < cols * 4) return error.BufferTooSmall;
+        }
+        const push = LayerNormBwdPush{ .rows = rows, .cols = cols, .eps_bits = eps_bits, .mode = mode };
+        const bufs = [_]*const buffer.Buffer{ GO, X, G, O };
+        const kern = if (use_f32) &self.kern_layer_norm_bwd_f32 else &self.kern_layer_norm_bwd;
+        if (mode == 0) {
+            // mode0: one thread per row → gx = ceilDiv(rows, 256).
+            try self.batchAppend(kern, &bufs, @intCast(bufs.len - 1), .{ .layer_norm_bwd = push }, ceilDiv(rows, 256), 1, 1);
+        } else {
+            // mode1/2: one workgroup per 256-col block (phase A 行 mean/inv 入 shared).
+            try self.batchAppend(kern, &bufs, @intCast(bufs.len - 1), .{ .layer_norm_bwd = push }, ceilDiv(cols, 256), 1, 1);
+        }
+    }
+
+    /// op48：deweight_norm 反向（weight_norm 重参数）。
+    /// a=go b=v c=g；p0=O p1=cols p2=eps(f32 位) p3=mode(0=gv 1=gg)，输出走 p9。
+    /// mode0 输出 gv[O,cols]；mode1 输出 gg[O]。
+    pub fn batchAddDeweightNormBwd(self: *Engine, go: u64, v: u64, g: u64, out: u64, O: u32, cols: u32, eps_bits: u32, mode: u32, use_f32: bool) !void {
+        if (O == 0 or cols == 0) return error.InvalidDimensions;
+        if (mode > 1) return error.InvalidDimensions;
+        const GO = try self.getBuf(go);
+        const V = try self.getBuf(v);
+        const G = try self.getBuf(g);
+        const O2 = try self.getBuf(out);
+        if (GO.bytes < @as(u64, O) * cols * 4 or V.bytes < @as(u64, O) * cols * 4)
+            return error.BufferTooSmall;
+        if (G.bytes < O * 4) return error.BufferTooSmall;
+        if (mode == 0) {
+            if (O2.bytes < @as(u64, O) * cols * 4) return error.BufferTooSmall;
+        } else {
+            if (O2.bytes < O * 4) return error.BufferTooSmall;
+        }
+        const push = DeweightNormBwdPush{ .O = O, .cols = cols, .eps_bits = eps_bits, .mode = mode };
+        const bufs = [_]*const buffer.Buffer{ GO, V, G, O2 };
+        const kern = if (use_f32) &self.kern_deweight_norm_bwd_f32 else &self.kern_deweight_norm_bwd;
+        if (mode == 0) {
+            const gy = @min(O, 65535);
+            try self.batchAppend(kern, &bufs, @intCast(bufs.len - 1), .{ .deweight_norm_bwd = push }, 1, gy, ceilDiv(O, 65535));
+        } else {
+            try self.batchAppend(kern, &bufs, @intCast(bufs.len - 1), .{ .deweight_norm_bwd = push }, ceilDiv(O, 256), 1, 1);
+        }
+    }
+
+    /// op47：conv_transpose1d 反向。a=x[B,C_in,L] b=w[C_in,C_out,K] c=go[B,C_out,oL]；
+    /// p0=B p1=C_in p2=L p3=C_out p4=K p5=stride p6=padding p7=output_padding
+    /// p8=dilation p9=out p10=mode(0=gx 1=gw 2=gb)。
+    /// oL 由 conv_transpose1d 几何公式内部推导（与 batchAddConvT1d 一致）。
+    pub fn batchAddConvT1dBwd(self: *Engine, x: u64, w: u64, go: u64, out: u64, B: u32, c_in: u32, l: u32, c_out: u32, k: u32, stride: u32, padding: u32, output_padding: u32, dil: u32, mode: u32) !void {
+        if (B == 0 or c_in == 0 or l == 0 or c_out == 0 or k == 0 or stride == 0 or dil == 0)
+            return error.InvalidDimensions;
+        if (mode > 2) return error.InvalidDimensions;
+        // 先验守卫（防 u64 下溢）：padding 上界须落在上采样范围内，
+        // 否则 conv_transpose1d 几何无意义（同 batchAddConvT1d）。
+        const up_extent: u64 = @as(u64, l - 1) * stride + dil * (k - 1);
+        if (2 * @as(u64, padding) > up_extent) return error.InvalidDimensions;
+        const l_out: u64 = up_extent + output_padding + 1 - 2 * @as(u64, padding);
+        if (l_out == 0 or l_out > std.math.maxInt(u32)) return error.InvalidDimensions;
+
+        const X = try self.getBuf(x);
+        const W = try self.getBuf(w);
+        const GO = try self.getBuf(go);
+        const OUT = try self.getBuf(out);
+        if (X.bytes < @as(u64, B) * c_in * l * 4) return error.BufferTooSmall;
+        if (W.bytes < @as(u64, c_in) * c_out * k * 4) return error.BufferTooSmall;
+        if (GO.bytes < @as(u64, B) * c_out * @as(u64, @intCast(l_out)) * 4) return error.BufferTooSmall;
+        if (mode == 0) {
+            if (OUT.bytes < @as(u64, B) * c_in * l * 4) return error.BufferTooSmall;
+        } else if (mode == 1) {
+            if (OUT.bytes < @as(u64, c_in) * c_out * k * 4) return error.BufferTooSmall;
+        } else {
+            if (OUT.bytes < c_out * 4) return error.BufferTooSmall;
+        }
+
+        const push = ConvT1dBwdPush{
+            .b = B, .c_in = c_in, .l = l, .c_out = c_out, .k = k,
+            .stride = stride, .padding = padding, .output_padding = output_padding,
+            .dilation = dil, .l_out = @intCast(l_out), .mode = mode,
+        };
+        const bufs = [_]*const buffer.Buffer{ X, W, GO, OUT };
+        if (mode == 0) {
+            const total: u64 = @as(u64, B) * c_in * l;
+            if (total > std.math.maxInt(u32)) return error.DimensionsTooLarge;
+            try self.batchAppend(&self.kern_conv_t1d_bwd, &bufs, @intCast(bufs.len - 1), .{ .conv_t1d_bwd = push }, ceilDiv(@intCast(total), 64), 1, 1);
+        } else if (mode == 1) {
+            const gw_total: u64 = @as(u64, c_in) * c_out * k;
+            if (gw_total > std.math.maxInt(u32)) return error.DimensionsTooLarge;
+            try self.batchAppend(&self.kern_conv_t1d_bwd, &bufs, @intCast(bufs.len - 1), .{ .conv_t1d_bwd = push }, @intCast(gw_total), 1, 1);
+        } else {
+            try self.batchAppend(&self.kern_conv_t1d_bwd, &bufs, @intCast(bufs.len - 1), .{ .conv_t1d_bwd = push }, ceilDiv(c_out, 64), 1, 1);
+        }
+    }
+
+    /// op49：N-D permute（通用 ≤4D）。out = permute(src, perm)。纯 gather，bit-exact。
+    /// in_shape[ndim]，perm[ndim]（out_shape[i]=in_shape[perm[i]]）。total=prod(in_shape)。
+    pub fn batchAddPermute(self: *Engine, src: u64, out: u64, ndim: u32, in_shape: [4]u32, perm: [4]u32) !void {
+        if (ndim == 0 or ndim > 4) return error.InvalidDimensions;
+        var total: u64 = 1;
+        for (0..ndim) |i| {
+            if (in_shape[i] == 0) return error.InvalidDimensions;
+            if (perm[i] >= ndim) return error.InvalidDimensions;
+            total *= in_shape[i];
+        }
+        if (total > std.math.maxInt(u32)) return error.DimensionsTooLarge;
+        const S = try self.getBuf(src);
+        const O = try self.getBuf(out);
+        if (S.bytes < total * 4 or O.bytes < total * 4) return error.BufferTooSmall;
+        const push = PermutePush{ .ndim = ndim, .in_shape = in_shape, .perm = perm, .total = @intCast(total) };
+        const bufs = [_]*const buffer.Buffer{ S, O };
+        try self.batchAppend(&self.kern_permute, &bufs, @intCast(bufs.len - 1), .{ .permute = push }, ceilDiv(@intCast(total), 256), 1, 1);
+    }
+
+    /// op50/51：广播 elementwise（add/mul）。a 为全张量（out 形状=a 形状），
+    /// b 广播到 a（每维 1 或相等，右对齐）。ndim≤4。纯逐元素，bit-exact。
+    pub fn batchAddBroadcast(self: *Engine, a: u64, b: u64, out: u64, ndim: u32, a_shape: [4]u32, b_shape: [4]u32, is_mul: bool) !void {
+        if (ndim == 0 or ndim > 4) return error.InvalidDimensions;
+        var total: u64 = 1;
+        for (0..ndim) |i| {
+            if (a_shape[i] == 0 or b_shape[i] == 0) return error.InvalidDimensions;
+            if (b_shape[i] != 1 and b_shape[i] != a_shape[i]) return error.InvalidDimensions;
+            total *= a_shape[i];
+        }
+        if (total > std.math.maxInt(u32)) return error.DimensionsTooLarge;
+        const A = try self.getBuf(a);
+        const B = try self.getBuf(b);
+        const O = try self.getBuf(out);
+        var btotal: u64 = 1;
+        for (0..ndim) |i| btotal *= b_shape[i];
+        if (A.bytes < total * 4 or B.bytes < btotal * 4 or O.bytes < total * 4) return error.BufferTooSmall;
+        const push = BcastPush{ .ndim = ndim, .a_shape = a_shape, .b_shape = b_shape, .total = @intCast(total) };
+        const bufs = [_]*const buffer.Buffer{ A, B, O };
+        const kern = if (is_mul) &self.kern_bcast_mul else &self.kern_bcast_add;
+        try self.batchAppend(kern, &bufs, @intCast(bufs.len - 1), .{ .bcast = push }, ceilDiv(@intCast(total), 256), 1, 1);
+    }
+
+    /// op57：逐元素 exp。out = exp(x)。elementwise，无归约。
+    pub fn batchAddExp(self: *Engine, x: u64, out: u64, n: u32) !void {
+        if (n == 0) return error.InvalidDimensions;
+        const X = try self.getBuf(x);
+        const O = try self.getBuf(out);
+        const need: u64 = @as(u64, n) * 4;
+        if (X.bytes < need or O.bytes < need) return error.BufferTooSmall;
+        const push = ExpPush{ .n = n };
+        const bufs = [_]*const buffer.Buffer{ X, O };
+        try self.batchAppend(&self.kern_exp, &bufs, @intCast(bufs.len - 1), .{ .exp = push }, ceilDiv(@intCast(n), 256), 1, 1);
+    }
+
+    /// op58：沿 axis 拼接。out = concat(a, b, axis)。纯搬运，bit-exact。
+    /// ndim≤4；除 axis 外 a/b 形状须一致；out_shape[axis] = a+b。
+    pub fn batchAddConcat(self: *Engine, a: u64, b: u64, out: u64, ndim: u32, axis: u32, a_shape: [4]u32, b_shape: [4]u32) !void {
+        if (ndim == 0 or ndim > 4 or axis >= ndim) return error.InvalidDimensions;
+        var total: u64 = 1;
+        var a_total: u64 = 1;
+        var b_total: u64 = 1;
+        for (0..ndim) |i| {
+            if (a_shape[i] == 0 or b_shape[i] == 0) return error.InvalidDimensions;
+            if (i != axis and a_shape[i] != b_shape[i]) return error.InvalidDimensions;
+            a_total *= a_shape[i];
+            b_total *= b_shape[i];
+            const od: u64 = if (i == axis) @as(u64, a_shape[i]) + b_shape[i] else a_shape[i];
+            total *= od;
+        }
+        if (total > std.math.maxInt(u32)) return error.DimensionsTooLarge;
+        const A = try self.getBuf(a);
+        const B = try self.getBuf(b);
+        const O = try self.getBuf(out);
+        if (A.bytes < a_total * 4 or B.bytes < b_total * 4 or O.bytes < total * 4) return error.BufferTooSmall;
+        const push = ConcatPush{ .ndim = ndim, .axis = axis, .a_shape = a_shape, .b_shape = b_shape, .total = @intCast(total) };
+        const bufs = [_]*const buffer.Buffer{ A, B, O };
+        try self.batchAppend(&self.kern_concat, &bufs, @intCast(bufs.len - 1), .{ .concat = push }, ceilDiv(@intCast(total), 256), 1, 1);
+    }
+
+    /// op59：沿 axis 反转。out = flip(src, axis)。纯搬运，bit-exact。
+    pub fn batchAddFlip(self: *Engine, src: u64, out: u64, ndim: u32, axis: u32, shape: [4]u32) !void {
+        if (ndim == 0 or ndim > 4 or axis >= ndim) return error.InvalidDimensions;
+        var total: u64 = 1;
+        for (0..ndim) |i| {
+            if (shape[i] == 0) return error.InvalidDimensions;
+            total *= shape[i];
+        }
+        if (total > std.math.maxInt(u32)) return error.DimensionsTooLarge;
+        const S = try self.getBuf(src);
+        const O = try self.getBuf(out);
+        if (S.bytes < total * 4 or O.bytes < total * 4) return error.BufferTooSmall;
+        const push = FlipPush{ .ndim = ndim, .axis = axis, .shape = shape, .total = @intCast(total) };
+        const bufs = [_]*const buffer.Buffer{ S, O };
+        try self.batchAppend(&self.kern_flip, &bufs, @intCast(bufs.len - 1), .{ .flip = push }, ceilDiv(@intCast(total), 256), 1, 1);
+    }
+
+    /// op52：单轴常量 pad。out = pad(src, pad_l, pad_r, axis, fill)。纯搬运，bit-exact。
+    /// ndim≤4；out_shape[i] = in_shape[i] + (i==axis ? pad_l+pad_r : 0)。
+    pub fn batchAddPad(self: *Engine, src: u64, out: u64, ndim: u32, axis: u32, pad_l: u32, pad_r: u32, in_shape: [4]u32, fill_bits: u32) !void {
+        if (ndim == 0 or ndim > 4 or axis >= ndim) return error.InvalidDimensions;
+        var total: u64 = 1;
+        for (0..ndim) |i| {
+            if (in_shape[i] == 0) return error.InvalidDimensions;
+            const extra: u64 = if (i == axis) @as(u64, pad_l) + pad_r else 0;
+            total *= @as(u64, in_shape[i]) + extra;
+        }
+        if (total > std.math.maxInt(u32)) return error.DimensionsTooLarge;
+        const S = try self.getBuf(src);
+        const O = try self.getBuf(out);
+        if (O.bytes < total * 4) return error.BufferTooSmall;
+        var in_total: u64 = 1;
+        for (0..ndim) |i| in_total *= in_shape[i];
+        if (S.bytes < in_total * 4) return error.BufferTooSmall;
+        const push = PadPush{ .ndim = ndim, .axis = axis, .pad_l = pad_l, .pad_r = pad_r, .in_shape = in_shape, .fill_bits = fill_bits, .total = @intCast(total) };
+        const bufs = [_]*const buffer.Buffer{ S, O };
+        try self.batchAppend(&self.kern_pad, &bufs, @intCast(bufs.len - 1), .{ .pad = push }, ceilDiv(@intCast(total), 256), 1, 1);
+    }
+
+    /// op53：单轴 slice forward。out = src[..., start:start+out_len, ...]。纯搬运，bit-exact。
+    pub fn batchAddSliceFwd(self: *Engine, src: u64, out: u64, ndim: u32, axis: u32, start: u32, in_shape: [4]u32, out_len: u32) !void {
+        if (ndim == 0 or ndim > 4 or axis >= ndim or out_len == 0) return error.InvalidDimensions;
+        var in_total: u64 = 1;
+        for (0..ndim) |i| {
+            if (in_shape[i] == 0) return error.InvalidDimensions;
+            in_total *= in_shape[i];
+        }
+        if (start + out_len > in_shape[axis]) return error.InvalidDimensions;
+        var total: u64 = 1;
+        for (0..ndim) |i| {
+            total *= if (i == axis) out_len else in_shape[i];
+        }
+        if (total > std.math.maxInt(u32)) return error.DimensionsTooLarge;
+        const S = try self.getBuf(src);
+        const O = try self.getBuf(out);
+        if (S.bytes < in_total * 4 or O.bytes < total * 4) return error.BufferTooSmall;
+        const push = SliceFwdPush{ .ndim = ndim, .axis = axis, .start = start, .in_shape = in_shape, .out_len = out_len, .total = @intCast(total) };
+        const bufs = [_]*const buffer.Buffer{ S, O };
+        try self.batchAppend(&self.kern_slice_fwd, &bufs, @intCast(bufs.len - 1), .{ .slice_fwd = push }, ceilDiv(@intCast(total), 256), 1, 1);
+    }
+
+    /// op55：batched trans_b matmul。C[b] = A[b] @ B[b]^T。
+    /// a=A[batch,M,K] b=B[batch,N,K]（trans_b 布局）p9=out=C[batch,M,N]。
+    pub fn batchAddMatmulBatchedTb(self: *Engine, a: u64, b: u64, out: u64, batch: u32, m: u32, k: u32, n: u32) !void {
+        if (batch == 0 or m == 0 or k == 0 or n == 0) return error.InvalidDimensions;
+        const A = try self.getBuf(a);
+        const B = try self.getBuf(b);
+        const C = try self.getBuf(out);
+        const at: u64 = @as(u64, batch) * m * k;
+        const bt: u64 = @as(u64, batch) * n * k;
+        const ct: u64 = @as(u64, batch) * m * n;
+        if (A.bytes < at * 4 or B.bytes < bt * 4 or C.bytes < ct * 4) return error.BufferTooSmall;
+        if (ct > std.math.maxInt(u32)) return error.DimensionsTooLarge;
+        const push = MatMulBatchedTbPush{ .batch = batch, .M = m, .K = k, .N = n };
+        const bufs = [_]*const buffer.Buffer{ A, B, C };
+        try self.batchAppend(&self.kern_matmul_batched_tb, &bufs, @intCast(bufs.len - 1), .{ .matmul_batched_tb = push }, ceilDiv(n, 16), ceilDiv(m, 16), batch);
     }
 
     /// Record per-row LayerNorm (same kernel + push as `layernorm`).
@@ -3003,6 +3656,26 @@ pub const Engine = struct {
         );
     }
 
+    /// op56：GELU 反向 dst[i] = go[i] * gelu'(x[i])（erf 精确版，
+    /// 与 gelu.comp 前向同一 A&S 7.1.26 近似，前后向自洽）。
+    /// 三 buffer（go/x/dst），每元素一线程。
+    pub fn batchAddGeluBwd(self: *Engine, go: u64, x: u64, dst: u64, n: u32) !void {
+        if (n == 0) return error.InvalidDimensions;
+        if (@as(u64, n) > (1 << 40)) return error.DimensionsTooLarge;
+        const S = try self.getBuf(go);
+        const M = try self.getBuf(x);
+        const O = try self.getBuf(dst);
+        if (S.bytes < @as(u64, n) * 4 or M.bytes < @as(u64, n) * 4 or O.bytes < @as(u64, n) * 4)
+            return error.BufferTooSmall;
+        const push = ElemPush{ .n = n };
+        const bufs = [_]*const buffer.Buffer{ S, M, O };
+        try self.batchAppend(
+            &self.kern_gelu_bwd, &bufs, @intCast(bufs.len - 1),
+            .{ .elem = push },
+            ceilDiv(n, 256), 1, 1,
+        );
+    }
+
     /// sigmoid/tanh 前向：out[i] = f(x[i])。两 buffer（x/out），
     /// mode 0=sigmoid 1=tanh，每元素一线程。
     pub fn batchAddActivationFwd(self: *Engine, x: u64, out: u64, n: u32, mode: u32) !void {
@@ -3185,6 +3858,11 @@ pub const Engine = struct {
             7 => {
                 if (p0 < 0) return error.InvalidDimensions;
                 try self.batchAddCopy(@intCast(a), @intCast(b), @intCast(p0));
+            },
+            60 => {
+                // copy_add: a=dst b=src c=other; p0=n.
+                if (p0 < 0) return error.InvalidDimensions;
+                try self.batchAddCopyAdd(@intCast(a), @intCast(b), @intCast(c), @intCast(p0));
             },
             8 => {
                 if (p0 < 0 or p1 < 0) return error.InvalidDimensions;
@@ -3432,6 +4110,160 @@ pub const Engine = struct {
                     @intCast(a), @intCast(b), @intCast(c), @intCast(p4),
                     @intCast(p0), @intCast(p1), @intCast(p2), @intCast(p3),
                 );
+            },
+            43 => {
+                // div_buf_scalar：a 就地 + b（1 元素标量槽）只读；p0=n。a/=b[0]。
+                if (p0 < 0) return error.InvalidDimensions;
+                try self.batchAddDivBufScalar(@intCast(a), @intCast(b), @intCast(p0));
+            },
+            44 => {
+                // div_inplace：a 就地 + b 只读；p0=n。a/=b。
+                if (p0 < 0) return error.InvalidDimensions;
+                try self.batchAddDivInplace(@intCast(a), @intCast(b), @intCast(p0));
+            },
+            45 => {
+                // layer_norm_bwd：a=go b=x c=gamma p9=out；
+                // p0=rows p1=cols p2=eps(f32 位) p3=mode。
+                if (p0 < 0 or p1 < 0 or p2 < 0 or p3 < 0) return error.InvalidDimensions;
+                try self.batchAddLayerNormBwd(
+                    @intCast(a), @intCast(b), @intCast(c), @intCast(p9),
+                    @intCast(p0), @intCast(p1),
+                    @truncate(@as(u64, @bitCast(p2))), @intCast(p3),
+                    p10 == 1,
+                );
+            },
+            56 => {
+                // gelu_bwd: a=go b=x p9=out；p0=n。导数口径见 shader 头注释。
+                if (p0 < 0) return error.InvalidDimensions;
+                try self.batchAddGeluBwd(@intCast(a), @intCast(b), @intCast(p9), @intCast(p0));
+            },
+            57 => {
+                // exp：a=x p9=out；p0=n。
+                if (p0 < 0) return error.InvalidDimensions;
+                try self.batchAddExp(@intCast(a), @intCast(p9), @intCast(p0));
+            },
+            58 => {
+                // concat：a=t1 b=t2 p10=out；p0=ndim p1=axis
+                // p2..p5=a_shape p6..p9=b_shape。
+                if (p0 < 0 or p1 < 0 or p10 < 0) return error.InvalidDimensions;
+                const ash = [4]u32{ @intCast(p2), @intCast(p3), @intCast(p4), @intCast(p5) };
+                const bsh = [4]u32{ @intCast(p6), @intCast(p7), @intCast(p8), @intCast(p9) };
+                try self.batchAddConcat(@intCast(a), @intCast(b), @intCast(p10), @intCast(p0), @intCast(p1), ash, bsh);
+            },
+            59 => {
+                // flip：a=src p9=out；p0=ndim p1=axis p2..p5=shape。
+                if (p0 < 0 or p1 < 0) return error.InvalidDimensions;
+                const sh = [4]u32{ @intCast(p2), @intCast(p3), @intCast(p4), @intCast(p5) };
+                try self.batchAddFlip(@intCast(a), @intCast(p9), @intCast(p0), @intCast(p1), sh);
+            },
+            55 => {
+                // matmul_batched_tb：a=A b=B p9=out；p0=batch p1=M p2=K p3=N。
+                if (p0 < 0 or p1 < 0 or p2 < 0 or p3 < 0) return error.InvalidDimensions;
+                try self.batchAddMatmulBatchedTb(
+                    @intCast(a), @intCast(b), @intCast(p9),
+                    @intCast(p0), @intCast(p1), @intCast(p2), @intCast(p3));
+            },
+            54 => {
+                // embed：a=ids b=table p9=out；p0=n p1=table_rows p2=emb_dim。
+                if (p0 < 0 or p1 < 0 or p2 < 0) return error.InvalidDimensions;
+                try self.batchAddEmbed(@intCast(a), @intCast(b), @intCast(p9), @intCast(p0), @intCast(p1), @intCast(p2));
+            },
+            53 => {
+                // slice_fwd：a=src p9=out；p0=ndim p1=axis p2=start p3..p6=in_shape p7=out_len。
+                if (p0 < 0 or p1 < 0 or p2 < 0 or p7 < 0) return error.InvalidDimensions;
+                const ish = [4]u32{ @intCast(p3), @intCast(p4), @intCast(p5), @intCast(p6) };
+                try self.batchAddSliceFwd(@intCast(a), @intCast(p9), @intCast(p0), @intCast(p1), @intCast(p2), ish, @intCast(p7));
+            },
+            52 => {
+                // pad：a=src p9=out；p0=ndim p1=axis p2=pad_l p3=pad_r
+                // p4..p7=in_shape p8=fill_bits。
+                if (p0 < 0 or p1 < 0 or p2 < 0 or p3 < 0 or p8 < 0) return error.InvalidDimensions;
+                const ish = [4]u32{ @intCast(p4), @intCast(p5), @intCast(p6), @intCast(p7) };
+                try self.batchAddPad(@intCast(a), @intCast(p9), @intCast(p0), @intCast(p1), @intCast(p2), @intCast(p3), ish, @truncate(@as(u64, @bitCast(p8))));
+            },
+            50, 51 => {
+                // broadcast add/mul：a 全张量，b 广播到 a；p9=out。
+                // p0=ndim，p1..p4=a_shape，p5..p8=b_shape。
+                if (p0 < 0) return error.InvalidDimensions;
+                const ndim: u32 = @intCast(p0);
+                const ash = [4]u32{ @intCast(p1), @intCast(p2), @intCast(p3), @intCast(p4) };
+                const bsh = [4]u32{ @intCast(p5), @intCast(p6), @intCast(p7), @intCast(p8) };
+                try self.batchAddBroadcast(@intCast(a), @intCast(b), @intCast(p9), ndim, ash, bsh, op == 51);
+            },
+            49 => {
+                // permute：a=src p9=out；p0=ndim，p1..p4=in_shape，p5..p8=perm。
+                if (p0 < 0) return error.InvalidDimensions;
+                const ndim: u32 = @intCast(p0);
+                const ish = [4]u32{
+                    @intCast(p1), @intCast(p2), @intCast(p3), @intCast(p4),
+                };
+                const pm = [4]u32{
+                    @intCast(p5), @intCast(p6), @intCast(p7), @intCast(p8),
+                };
+                try self.batchAddPermute(@intCast(a), @intCast(p9), ndim, ish, pm);
+            },
+            47 => {
+                // conv_t1d_bwd：a=x b=w c=go p9=out；
+                // p0=B p1=C_in p2=L p3=C_out p4=K p5=stride p6=padding
+                // p7=output_padding p8=dilation p10=mode。
+                if (p0 < 0 or p1 < 0 or p2 < 0 or p3 < 0 or p4 < 0 or p5 < 0 or p6 < 0 or p7 < 0 or p8 < 0 or p10 < 0)
+                    return error.InvalidDimensions;
+                try self.batchAddConvT1dBwd(
+                    @intCast(a), @intCast(b), @intCast(c), @intCast(p9),
+                    @intCast(p0), @intCast(p1), @intCast(p2), @intCast(p3),
+                    @intCast(p4), @intCast(p5), @intCast(p6), @intCast(p7),
+                    @intCast(p8), @intCast(p10),
+                );
+            },
+            48 => {
+                // deweight_norm_bwd：a=go b=v c=g p9=out；
+                // p0=O p1=cols p2=eps(f32 位) p3=mode。
+                if (p0 < 0 or p1 < 0 or p2 < 0 or p3 < 0) return error.InvalidDimensions;
+                try self.batchAddDeweightNormBwd(
+                    @intCast(a), @intCast(b), @intCast(c), @intCast(p9),
+                    @intCast(p0), @intCast(p1),
+                    @truncate(@as(u64, @bitCast(p2))), @intCast(p3),
+                    p4 == 1,
+                );
+            },
+            46 => {
+                // softmax_bwd：a=go b=y p9=out；p0=rows p1=cols。
+                if (p0 < 0 or p1 < 0) return error.InvalidDimensions;
+                try self.batchAddSoftmaxBwd(
+                    @intCast(a), @intCast(b), @intCast(p9),
+                    @intCast(p0), @intCast(p1),
+                );
+            },
+            61 => {
+                // rvc_batch_add 的 out 形参恒传 0，g 必须走 p9。
+                if (p0 < 0 or p9 < 0) return error.InvalidDimensions;
+                const A_wd: f32 = @bitCast(@as(u32, @truncate(@as(u64, @bitCast(p1)))));
+                const A_b1: f32 = @bitCast(@as(u32, @truncate(@as(u64, @bitCast(p2)))));
+                const A_b2: f32 = @bitCast(@as(u32, @truncate(@as(u64, @bitCast(p3)))));
+                const A_c1: f32 = @bitCast(@as(u32, @truncate(@as(u64, @bitCast(p4)))));
+                const A_c2: f32 = @bitCast(@as(u32, @truncate(@as(u64, @bitCast(p5)))));
+                const A_ib: f32 = @bitCast(@as(u32, @truncate(@as(u64, @bitCast(p6)))));
+                const A_ep: f32 = @bitCast(@as(u32, @truncate(@as(u64, @bitCast(p7)))));
+                const A_cf: f32 = @bitCast(@as(u32, @truncate(@as(u64, @bitCast(p8)))));
+                try self.batchAddAdamWFused(
+                    @intCast(a), @intCast(b), @intCast(c), @intCast(p9),
+                    @intCast(p0), A_wd, A_b1, A_b2, A_c1, A_c2, A_ib, A_ep, A_cf);
+            },
+            64 => {
+                // split-K matmul: a=A b=B out=p9; p0=M p1=K p2=N p3=splitk
+                // p4=partial buffer id (allocated by caller / graph runner).
+                if (p0 < 0 or p1 < 0 or p2 < 0 or p3 < 0 or p9 < 0 or p4 < 0) return error.InvalidDimensions;
+                try self.batchAddMatmulSplitK(@intCast(a), @intCast(b), @intCast(p9), @intCast(p4),
+                    @intCast(p0), @intCast(p1), @intCast(p2), @intCast(p3));
+            },
+            63 => {
+                if (p0 < 0 or p9 < 0) return error.InvalidDimensions;
+                try self.batchAddNsfActBwd(@intCast(a), @intCast(b), @intCast(c), @intCast(p9), @intCast(p10), @intCast(p0));
+            },
+            62 => {
+                // fused mul broadcast backward: go=a, a=b, b=c, out=p9=ga, p10=gb
+                if (p0 < 0 or p1 < 0 or p9 < 0 or p10 < 0) return error.InvalidDimensions;
+                try self.batchAddMulBwdBcast(@intCast(a), @intCast(b), @intCast(c), @intCast(p9), @intCast(p0), @intCast(p1), @intCast(p2), @intCast(p3));
             },
             else => return error.InvalidOp,
         }

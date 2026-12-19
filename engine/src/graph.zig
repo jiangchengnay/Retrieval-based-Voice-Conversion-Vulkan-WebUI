@@ -79,6 +79,17 @@ pub const Graph = struct {
         }
     }
 
+    /// K-246：把本图的所有 op 追加到当前 batch（不 begin、不 commit）。
+    /// 多图合批：调用方先一次 batchBegin，再对多个图 addNodes，最后
+    /// 一次 commit——把 N 次 submit+fence 合成 1 次。依赖靠 buffer
+    /// 句柄编码，各图 buffer 互不交叉时引擎依赖跟踪自动保序。
+    pub fn addNodes(self: *Graph) !void {
+        const eng = self.eng;
+        for (self.nodes[0..self.n_nodes]) |nd| {
+            try eng.batchAddOp(nd.op, nd.a, nd.b, nd.c, nd.out, &nd.p);
+        }
+    }
+
     /// 阻塞等待所有在途异步提交完成（rvc_batch_wait 语义）。同步提交后
     /// 调用是 no-op。
     pub fn wait(self: *Graph) !void {

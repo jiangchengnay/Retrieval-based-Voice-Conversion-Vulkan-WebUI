@@ -51,13 +51,18 @@ void main() {
     const uint x_base = (b * pc.C_in + g * pc.C_in_g) * pc.L;
     const uint w_base = co * Kdim;
 
+    // J27b: gk=ci_g*K+tap 顺序与原来完全一致（ci_g 外、tap 内），
+    // 省掉每 gk 一次整数除法；bit-exact。
     float acc = 0.0;
-    for (uint gk = 0u; gk < Kdim; gk++) {
-        const uint ci_g = gk / pc.K;
-        const uint tap = gk - ci_g * pc.K;
-        const int pos = int(lo) * int(pc.stride) + int(tap) - int(pc.pad_l);
-        if (pos >= 0 && pos < int(pc.L)) {
-            acc += x[x_base + ci_g * pc.L + uint(pos)] * w[w_base + gk];
+    for (uint ci_g = 0u; ci_g < pc.C_in_g; ci_g++) {
+        const int base_pos = int(lo) * int(pc.stride) - int(pc.pad_l);
+        const uint wb = w_base + ci_g * pc.K;
+        const uint xb = x_base + ci_g * pc.L;
+        for (uint tap = 0u; tap < pc.K; tap++) {
+            const int pos = base_pos + int(tap);
+            if (pos >= 0 && pos < int(pc.L)) {
+                acc += x[xb + uint(pos)] * w[wb + tap];
+            }
         }
     }
 

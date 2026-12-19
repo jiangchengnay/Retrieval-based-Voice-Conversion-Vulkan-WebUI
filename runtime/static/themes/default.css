@@ -1,42 +1,130 @@
 /* ============================================================
-   RVC-Vulkan 默认主题（CSS 变量）
-   主题包机制：把自定义主题放到 runtime/static/themes/<名字>/ 下，
-   包含 theme.css（覆盖下列变量）与 theme.json（名称/作者/说明）。
-   前端通过右上角"主题"下拉切换（data-theme 属性）。
-   本文件即"默认主题"，同时承载全部组件样式（新控件沿用 var(--*)）。
+   RVC-Vulkan · 设计令牌（默认主题 / 深色 + 浅色）
+   ------------------------------------------------------------
+   主题包机制：runtime/static/themes/<名字>/theme.css 覆盖这些变量即可，
+   前端右上角「主题」下拉切换（html[data-theme]）。
+   深浅色由 html[data-mode="dark|light"] 控制（默认跟随系统）。
+   旧主题只需覆盖 --bg/--card/--fg/--accent/--border 等旧变量仍然生效。
    ============================================================ */
+
 :root {
-    /* 背景与卡片（原版 RVC 深色观感） */
-    --bg: #0b0f19;
-    --bg-image: linear-gradient(165deg, #0b0f19 0%, #111a2e 55%, #0e1424 100%);
-    --card: #161d30;
-    --card-hover: #1d2740;
-    --border: #2a3550;
+  color-scheme: dark;
 
-    /* 文字 */
-    --fg: #e6ecfa;
-    --muted: #8b9cc2;
-    --heading: #ffffff;
+  /* ---- 基础面 ---- */
+  --bg: #0b0f19;
+  --bg-image: radial-gradient(1200px 600px at 15% -10%, rgba(79, 140, 255, .16), transparent 60%),
+              radial-gradient(900px 500px at 110% 0%, rgba(124, 92, 255, .12), transparent 55%),
+              linear-gradient(165deg, #0b0f19 0%, #111a2e 55%, #0e1424 100%);
+  --surface: #121a2b;
+  --surface-2: #172138;
+  --surface-3: #1c2844;
+  --card: #161d30;
+  --card-hover: #1d2740;
+  --border: #2a3550;
+  --border-strong: #3a4870;
 
-    /* 强调色（原版权重感蓝） */
-    --accent: #4f8cff;
-    --accent-hover: #3d7ae8;
-    --ok: #3ddc84;
-    --err: #ff5d5d;
-    --warn: #ffb84d;
+  /* ---- 文字 ---- */
+  --fg: #e6ecfa;
+  --muted: #8b9cc2;
+  --faint: #64739a;
+  --heading: #ffffff;
 
-    /* 组件 */
-    --radius: 10px;
-    --shadow: 0 3px 10px rgba(0, 0, 0, .45);
-    --font: "Segoe UI", system-ui, "PingFang SC", "Microsoft YaHei", sans-serif;
-    --mono: "Cascadia Code", Consolas, "JetBrains Mono", monospace;
+  /* ---- 强调与语义色 ---- */
+  --accent: #4f8cff;
+  --accent-hover: #3d7ae8;
+  --accent-soft: rgba(79, 140, 255, .14);
+  --accent-ring: rgba(79, 140, 255, .38);
+  --ok: #3ddc84;
+  --ok-soft: rgba(61, 220, 132, .12);
+  --err: #ff5d5d;
+  --err-soft: rgba(255, 93, 93, .12);
+  --warn: #ffb84d;
+  --warn-soft: rgba(255, 184, 77, .12);
+  --info: #7c5cff;
 
-    /* P2 新增组件变量 */
-    --input-bg: #0e1424;             /* 输入框/下拉底色 */
-    --slider-track: #273049;         /* 滑块轨道 */
-    --console-bg: #0a0e18;           /* 实时日志面板 */
-    --console-fg: #c8d6f0;           /* 日志默认文字 */
+  /* ---- 组件 ---- */
+  --radius: 10px;
+  --radius-sm: 8px;
+  --radius-lg: 16px;
+  --radius-pill: 999px;
+  --shadow: 0 3px 10px rgba(0, 0, 0, .45);
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, .35);
+  --shadow-lg: 0 18px 50px rgba(0, 0, 0, .55);
+  --font: "Segoe UI", system-ui, "PingFang SC", "Microsoft YaHei", sans-serif;
+  --mono: "Cascadia Code", Consolas, "JetBrains Mono", monospace;
+  --ease: cubic-bezier(.2, .7, .3, 1);
+  --dur: .18s;
+
+  /* ---- 表单 / 日志 ---- */
+  --input-bg: #0e1424;
+  --input-border: #2a3550;
+  --slider-track: #273049;
+  --console-bg: #0a0e18;
+  --console-fg: #c8d6f0;
+  --console-line: rgba(200, 214, 240, .08);
+
+  /* ---- 布局 ---- */
+  --rail-w: 232px;
+  --topbar-h: 60px;
+  --content-max: 1180px;
 }
 
-/* 深色/浅色等其它主题只需在 runtime/static/themes/<名字>/theme.css
-   里重新声明这些变量（同文件内可加自定义类）。默认主题即本文件。 */
+/* ---------------- 浅色模式 ---------------- */
+:root[data-mode="light"] {
+  color-scheme: light;
+  --bg: #f5f7fb;
+  --bg-image: radial-gradient(1200px 600px at 10% -10%, rgba(79, 140, 255, .10), transparent 60%),
+              radial-gradient(900px 500px at 110% 0%, rgba(124, 92, 255, .08), transparent 55%),
+              linear-gradient(165deg, #f7f9fd 0%, #eef2f9 60%, #f5f7fb 100%);
+  --surface: #ffffff;
+  --surface-2: #f1f4fa;
+  --surface-3: #e7ecf5;
+  --card: #ffffff;
+  --card-hover: #f1f4fa;
+  --border: #dde3ee;
+  --border-strong: #c4cde0;
+  --fg: #1d2637;
+  --muted: #5d6b85;
+  --faint: #8894ab;
+  --heading: #0d1524;
+  --accent: #2f6fe4;
+  --accent-hover: #255dc6;
+  --accent-soft: rgba(47, 111, 228, .10);
+  --accent-ring: rgba(47, 111, 228, .30);
+  --ok: #128a4e;
+  --ok-soft: rgba(18, 138, 78, .10);
+  --err: #d02f2f;
+  --err-soft: rgba(208, 47, 47, .09);
+  --warn: #a86a00;
+  --warn-soft: rgba(168, 106, 0, .10);
+  --info: #6244d8;
+  --shadow: 0 2px 6px rgba(20, 32, 56, .08);
+  --shadow-sm: 0 1px 2px rgba(20, 32, 56, .06);
+  --shadow-lg: 0 18px 50px rgba(20, 32, 56, .18);
+  --input-bg: #ffffff;
+  --input-border: #cfd7e6;
+  --slider-track: #dfe5f0;
+  --console-bg: #0f1522;
+  --console-fg: #cdd8ef;
+  --console-line: rgba(205, 216, 239, .08);
+}
+
+/* ---------------- 备选主题包示例：ocean ---------------- */
+:root[data-theme="ocean"] {
+  --accent: #17b8c9;
+  --accent-hover: #0fa2b1;
+  --accent-soft: rgba(23, 184, 201, .14);
+  --accent-ring: rgba(23, 184, 201, .38);
+  --info: #22a06b;
+}
+:root[data-theme="ocean"][data-mode="light"] {
+  --accent: #0b8f9e;
+  --accent-hover: #077b88;
+  --accent-soft: rgba(11, 143, 158, .10);
+  --accent-ring: rgba(11, 143, 158, .30);
+}
+
+/* 减少动效偏好 */
+@media (prefers-reduced-motion: reduce) {
+  :root { --dur: 0.001s; }
+}

@@ -1,0 +1,13 @@
+// out[i] = sum_z partial[z*ntot + i]  (split-K matmul reduction).
+#version 450
+layout(local_size_x=256) in;
+layout(set=0,binding=0) readonly buffer BS { float src[]; };
+layout(set=0,binding=1) buffer BD { float dst[]; };
+layout(push_constant) uniform PC { uint ntot; uint splitk; } pc;
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.ntot) return;
+    float acc = 0.0;
+    for (uint z = 0u; z < pc.splitk; z++) acc += src[z * pc.ntot + i];
+    dst[i] = acc;
+}

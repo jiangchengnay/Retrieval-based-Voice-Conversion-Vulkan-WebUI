@@ -1,0 +1,81 @@
+// GELU backward (exact erf form, matches gelu.comp forward bit-for-bit).
+//
+// y = 0.5*x*(1 + erf(x/sqrt(2)))
+// dy/dx = 0.5*(1 + erf(u)) + 0.5*x*sqrt(2/pi)*exp(-x*x/2),  u = x/sqrt(2)
+//
+// The erf approximation is the SAME Abramowitz-Stegun 7.1.26 series used
+// by gelu.comp, so backward derivative is consistent with the forward
+// value the model actually produced (tanh-approx numpy reference differs
+// by design; GPU chain is self-consistent).
+//
+// 3 buffers: go (read), x (read, forward input), dst (write).
+// Flat 1D dispatch over N elements, 256 threads/workgroup (gid.x-only
+// indexing — same AMD Radeon Pro VII lane0 workaround as gelu.comp).
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BGO { float go[]; };
+layout(set = 0, binding = 1) readonly buffer BX  { float x[]; };
+layout(set = 0, binding = 2) buffer BD { float dst[]; };
+
+layout(push_constant) uniform PC {
+    uint n;
+} pc;
+
+const float INV_SQRT2 = 0.7071067811865476;
+
+float erf_as(float u) {
+    const float ax = abs(u);
+    const float p = 0.3275911;
+    const float t = 1.0 / (1.0 + p * ax);
+    float poly = ((((1.061405429 * t + (-1.453152027)) * t + 1.421413741)
+                   * t + (-0.284496736)) * t + 0.254829592) * t;
+    float erfv = 1.0 - poly * exp(-ax * ax);
+    if (u < 0.0) erfv = -erfv;
+    return erfv;
+}
+
+vec4 erf_as4(vec4 u) {
+    const vec4 ax = abs(u);
+    const vec4 p = vec4(0.3275911);
+    const vec4 t = 1.0 / (1.0 + p * ax);
+    vec4 poly = ((((vec4(1.061405429) * t + vec4(-1.453152027)) * t + vec4(1.421413741))
+                   * t + vec4(-0.284496736)) * t + vec4(0.254829592)) * t;
+    vec4 erfv = 1.0 - poly * exp(-ax * ax);
+    erfv = mix(erfv, -erfv, lessThan(u, vec4(0.0)));
+    return erfv;
+}
+
+float gelu_d(float xv) {
+    const float u = xv * INV_SQRT2;
+    const float e = erf_as(u);
+    const float k = 0.7978845608028654; // sqrt(2/pi)
+    return 0.5 * (1.0 + e) + 0.5 * xv * k * exp(-0.5 * xv * xv);
+}
+
+vec4 gelu_d4(vec4 xv) {
+    const vec4 u = xv * vec4(INV_SQRT2);
+    const vec4 e = erf_as4(u);
+    const vec4 k = vec4(0.7978845608028654);
+    return vec4(0.5) * (vec4(1.0) + e)
+         + vec4(0.5) * xv * k * exp(-vec4(0.5) * xv * xv);
+}
+
+void main() {
+    const uint gid = gl_GlobalInvocationID.x;
+    const uint i4 = gid * 4u;
+    if (i4 + 3u < pc.n) {
+        vec4 xv = vec4(x[i4], x[i4 + 1u], x[i4 + 2u], x[i4 + 3u]);
+        vec4 gv = vec4(go[i4], go[i4 + 1u], go[i4 + 2u], go[i4 + 3u]);
+        vec4 d = gv * gelu_d4(xv);
+        dst[i4] = d.x;
+        dst[i4 + 1u] = d.y;
+        dst[i4 + 2u] = d.z;
+        dst[i4 + 3u] = d.w;
+        return;
+    }
+    for (uint i = i4; i < pc.n && i < i4 + 4u; i++) {
+        dst[i] = go[i] * gelu_d(x[i]);
+    }
+}

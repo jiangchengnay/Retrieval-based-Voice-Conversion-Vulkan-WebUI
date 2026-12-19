@@ -1,0 +1,108 @@
+// op47 conv_transpose1d backward — one shader, three dispatch modes
+// (engine BatchEntry binds <=4 buffers so gx/gw/gb are separate dispatches
+// with different push mode):
+//   mode 0: gx[B,C_in,L] = per input elem: Σ_k [valid] Σ_o go[b,o,pos]*w[c,o,k]
+//           pos = t*stride - padding + k*dilation, valid if 0<=pos<oL
+//   mode 1: gw[C_in,C_out,K] = Σ_{b,t: valid} go[b,o,pos]*x[b,c,t]
+//           (one workgroup per weight elem, 64 lanes split (b,t), tree reduce)
+//   mode 2: gb[C_out] = Σ_{b,t} go[b,o,t]
+// x=[B,C_in,L], w=[C_in,C_out,K] (PyTorch convT layout), go=[B,C_out,oL].
+// oL = (L-1)*stride - 2*padding + dilation*(K-1) + output_padding + 1 (host).
+// Accumulation in float32 (matches the baseline f32 GPU path — op2 conv1d
+// tiled f32 for gx). RVC_TRAIN_BWD_F64 未启用时默认 f32。
+#version 450
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BX { float x[]; };    // [B, C_in, L]
+layout(set = 0, binding = 1) readonly buffer BW { float w[]; };    // [C_in, C_out, K]
+layout(set = 0, binding = 2) readonly buffer BGO { float go[]; };  // [B, C_out, L_out]
+layout(set = 0, binding = 3) buffer BOUT { float out_data[]; };    // mode-dependent
+
+shared float sacc[64];
+
+layout(push_constant) uniform PC {
+    uint B;
+    uint c_in;
+    uint l;
+    uint c_out;
+    uint k;
+    uint stride;
+    uint padding;
+    uint output_padding;
+    uint dilation;
+    uint l_out;
+    uint mode;    // 0=gx 1=gw 2=gb
+} pc;
+
+void main() {
+    const int dil = int(pc.dilation);
+
+    if (pc.mode == 1u) {
+        // gw[C_in, C_out, K] — one workgroup per weight element.
+        const uint gw_total = pc.c_in * pc.c_out * pc.k;
+        const uint wid = gl_WorkGroupID.x;
+        if (wid >= gw_total) return;
+        const uint lane = gl_LocalInvocationIndex;
+        const uint c = wid / (pc.c_out * pc.k);
+        const uint rem = wid % (pc.c_out * pc.k);
+        const uint o = rem / pc.k;
+        const uint kk = rem % pc.k;
+        float acc = 0.0;
+        const uint BT = pc.B * pc.l;
+        for (uint idx = lane; idx < BT; idx += 64u) {
+            const uint bb = idx / pc.l;
+            const uint t = idx % pc.l;
+            const int pos = int(t) * int(pc.stride) - int(pc.padding) + int(kk) * dil;
+            if (pos >= 0 && pos < int(pc.l_out)) {
+                acc += go[(bb * pc.c_out + o) * pc.l_out + uint(pos)] *
+                       x[(bb * pc.c_in + c) * pc.l + t];
+            }
+        }
+        sacc[lane] = acc;
+        barrier();
+        for (uint s = 32u; s > 0u; s >>= 1u) {
+            if (lane < s) sacc[lane] += sacc[lane + s];
+            barrier();
+        }
+        if (lane == 0u) out_data[wid] = sacc[0];
+        return;
+    }
+
+    if (pc.mode == 0u) {
+        // gx[B, C_in, L]: per input element gather over k and o.
+        const uint gid = gl_GlobalInvocationID.x;
+        const uint total = pc.B * pc.c_in * pc.l;
+        if (gid >= total) return;
+        const uint bb = gid / (pc.c_in * pc.l);
+        const uint rem = gid % (pc.c_in * pc.l);
+        const uint c = rem / pc.l;
+        const uint t = rem % pc.l;
+        const int tbase = int(t) * int(pc.stride) - int(pc.padding);
+        // Accumulation order matches op2 conv1d (implicit GEMM): reduction
+        // index gk = o*K + kk monotonic (o outer, kk inner) -> bit-identical
+        // to the baseline gx = conv1d(go, w) path.
+        float acc = 0.0;
+        for (uint o = 0u; o < pc.c_out; ++o) {
+            for (uint kk = 0u; kk < pc.k; ++kk) {
+                const int pos = tbase + int(kk) * dil;
+                if (pos < 0 || pos >= int(pc.l_out)) continue;
+                acc += go[(bb * pc.c_out + o) * pc.l_out + uint(pos)] *
+                       w[(c * pc.c_out + o) * pc.k + kk];
+            }
+        }
+        out_data[gid] = acc;
+        return;
+    }
+
+    // mode 2: gb[C_out] = Σ_{b,t} go[b,o,t]
+    const uint o = gl_GlobalInvocationID.x;
+    if (o >= pc.c_out) return;
+    float acc = 0.0;
+    for (uint bb = 0u; bb < pc.B; ++bb) {
+        for (uint t = 0u; t < pc.l_out; ++t) {
+            acc += go[(bb * pc.c_out + o) * pc.l_out + t];
+        }
+    }
+    out_data[o] = acc;
+}

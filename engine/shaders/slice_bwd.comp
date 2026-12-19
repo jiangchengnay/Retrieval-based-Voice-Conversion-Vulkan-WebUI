@@ -3,7 +3,7 @@
 //   mode 0 (fwd): out[b,c,t] = x[b, start+c, t]，out [B, C_out, T]
 //   mode 1 (bwd): gx[b,c,t] = (start<=c<start+C_out) ? go[b, c-start, t] : 0
 //                 gx [B, C_in, T]，go [B, C_out, T]（scatter，不重叠）
-// 沿 axis=1 切片/散射。逐元素一线程。
+// 语义与 tape.slice/nb.slice_backward（axis=1）一致。逐元素一线程。
 #version 450
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;

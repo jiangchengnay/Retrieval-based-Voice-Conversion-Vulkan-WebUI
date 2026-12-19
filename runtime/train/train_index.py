@@ -34,8 +34,10 @@
 
 命令行（与原版一致）::
 
-    python runtime/train/train_index.py <exp_name> <version> <outside_root> <n_cpu> [mode]
+    python runtime/train/train_index.py <exp_name> <version> <outside_root> <n_cpu> [mode] [pitch_weight]
     <exp_name> 须为工作区绝对路径（workspaces/<项目>/<任务>/exp）；旧 logs/<exp> 已废弃。
+    pitch_weight > 0 时构建 769 维索引（768 特征 + 1 音高维），f0 取
+    <exp_name>/2a_f0/*.npy；pitch_weight = 0（默认）时保持原有 768 维行为。
 """
 
 from __future__ import annotations
@@ -45,6 +47,7 @@ import os
 import re
 import shutil
 import sys
+from typing import Optional
 
 import numpy as np
 
@@ -93,7 +96,50 @@ def _feature_dir(exp_dir: str, version: int) -> str:
     return os.path.join(exp_dir, sub)
 
 
-def build_feature_store(exp_dir: str, version: int = 2, paths=None):
+def _resolve_pitch_path(feature_path: str, pitch_dir: str) -> str:
+    """根据特征文件路径推导对应 f0 文件路径（``<key>.wav.npy`` / ``<key>.npy``）。"""
+    name = os.path.basename(feature_path)
+    stem = name[:-4] if name.lower().endswith(".npy") else name
+    candidates = [os.path.join(pitch_dir, stem + ".npy")]
+    if not stem.lower().endswith(".wav"):
+        candidates.append(os.path.join(pitch_dir, stem + ".wav.npy"))
+    for cand in candidates:
+        if os.path.isfile(cand):
+            return cand
+    raise FileNotFoundError(
+        "找不到特征 %s 对应的 f0 文件（候选：%s）"
+        % (feature_path, ", ".join(candidates))
+    )
+
+
+def _resample_pitch(f0: np.ndarray, target_len: int) -> np.ndarray:
+    """把 f0（约 100fps）下采样/重采样到特征帧数（约 50fps）。
+
+    优先每 2 帧取均值（100fps→50fps 严格 2:1）；长度不匹配时退化为
+    线性插值重采样，保证长度与特征帧数一致。
+    """
+    f0 = np.asarray(f0, dtype=np.float64).reshape(-1)
+    m = int(f0.shape[0])
+    if target_len <= 0:
+        return np.zeros(0, dtype=np.float64)
+    if m == 0:
+        return np.zeros(target_len, dtype=np.float64)
+    if m >= 2 * target_len:
+        return f0[: 2 * target_len].reshape(target_len, 2).mean(axis=1)
+    return np.interp(
+        np.linspace(0.0, m - 1.0, target_len),
+        np.arange(m, dtype=np.float64),
+        f0,
+    )
+
+
+def build_feature_store(
+    exp_dir: str,
+    version: int = 2,
+    paths=None,
+    pitch_dir: Optional[str] = None,
+    pitch_weight: float = 0.0,
+):
     """读取 ``3_feature256|768`` 下全部 .npy 特征并拼接。
 
     Args:
@@ -101,14 +147,20 @@ def build_feature_store(exp_dir: str, version: int = 2, paths=None):
         version: 1 → 3_feature256（HuBERT v1，256 维）；2 → 3_feature768。
         paths: 可选，限定只读这些 .npy 路径（多说话人分组时按组传入）；
             缺省扫描 ``3_feature*`` 目录下全部 .npy。
+        pitch_dir: 可选，f0 文件目录（如 ``<exp_dir>/2a_f0``）。非 None 且
+            ``pitch_weight > 0`` 时启用音高维拼接（768→769）。
+        pitch_weight: 音高维缩放系数（默认 0.0 = 不拼接，保持 768 维）。
+            音高维 = ``log(1 + f0_hz/700) * (sqrt(base_dim) * pitch_weight)``，
+            base_dim 为原始特征维度（v2 时为 768）。
 
     Returns:
         (X, stats)：
             X: [N, D] float32 拼接后的全部特征（行序与文件名排序一致）；
+               启用音高维时 D = base_dim + 1（如 769）；
             stats: list[dict]，每项 {file, frames, shape} 逐文件统计。
 
     Raises:
-        FileNotFoundError: 特征目录不存在。
+        FileNotFoundError: 特征目录不存在，或 f0 目录/文件缺失。
         RuntimeError: 特征目录为空或无有效 .npy。
         ValueError: 特征维度不一致或不是 2D。
     """
@@ -130,6 +182,14 @@ def build_feature_store(exp_dir: str, version: int = 2, paths=None):
             "特征目录为空：%s（请先进行特征提取）" % feature_dir
         )
 
+    use_pitch = bool(pitch_dir) and float(pitch_weight) > 0.0
+    if use_pitch:
+        pitch_dir = os.path.abspath(os.fspath(pitch_dir))
+        if not os.path.isdir(pitch_dir):
+            raise FileNotFoundError("f0 目录不存在：%s" % pitch_dir)
+    else:
+        pitch_dir = None
+
     arrays = []
     stats = []
     dim = None
@@ -139,6 +199,18 @@ def build_feature_store(exp_dir: str, version: int = 2, paths=None):
         if a.ndim != 2:
             raise ValueError(
                 "特征文件必须是 2D [frame, D]：%s（实际 %dD）" % (p, a.ndim)
+            )
+        if use_pitch:
+            base_dim = a.shape[1]
+            f0_path = _resolve_pitch_path(p, pitch_dir)
+            f0 = np.load(f0_path, allow_pickle=False)
+            f0 = _resample_pitch(f0, a.shape[0])
+            # 音高维：log(1 + f0/700) 缩放到与特征维度可比（v2: sqrt(768)≈27.7）
+            pitch_emb = np.log1p(f0 / 700.0) * (
+                np.sqrt(float(base_dim)) * float(pitch_weight)
+            )
+            a = np.concatenate(
+                [a, pitch_emb.astype(np.float32)[:, None]], axis=1
             )
         if dim is None:
             dim = a.shape[1]
@@ -326,6 +398,8 @@ def _build_single_index(
     _flat: bool,
     paths,
     speaker_id=None,
+    pitch_dir: Optional[str] = None,
+    pitch_weight: float = 0.0,
 ) -> str:
     """为**一组**特征构建一个索引（单说话人或多说话人的单个分组）。
 
@@ -342,8 +416,11 @@ def _build_single_index(
     scope = ("[spk%s] " % speaker_id) if speaker_id is not None else ""
     suffix = "" if speaker_id is None else "_spkid%s" % speaker_id
 
-    # 1) 读取并打乱特征（固定 seed 可复现）
-    big_npy, stats = build_feature_store(exp_dir, version, paths=paths)
+    # 1) 读取并打乱特征（固定 seed 可复现；可选拼接音高维 → 769）
+    big_npy, stats = build_feature_store(
+        exp_dir, version, paths=paths,
+        pitch_dir=pitch_dir, pitch_weight=pitch_weight,
+    )
     n_total, dim = big_npy.shape
     rng = np.random.default_rng(seed)
     big_npy = big_npy[rng.permutation(n_total)]
@@ -448,6 +525,8 @@ def train_index(
     outside_root: str = "assets/indices",
     seed: int = _SEED,
     manifest_path=None,
+    pitch_dir: Optional[str] = None,
+    pitch_weight: float = 0.0,
 ):
     """构建特征索引（对齐原版 ``train/train_index.py`` 的训练流程）。
 
@@ -465,6 +544,9 @@ def train_index(
         seed: 打乱与聚类随机种子（固定可复现）。
         manifest_path: 可选，多说话人清单路径；缺省自动读
             ``<exp_dir>/multispeaker_manifest.json``（不存在则单索引）。
+        pitch_dir: 可选，f0 目录（如 ``<exp_dir>/2a_f0``）。非 None 且
+            ``pitch_weight > 0`` 时构建 769 维索引（768 特征 + 1 音高）。
+        pitch_weight: 音高维缩放系数（默认 0.0 = 保持 768 维行为不变）。
 
     Returns:
         单说话人路径：索引文件 str（<exp>/added_IVF{n}_Flat_nprobe_1_
@@ -487,8 +569,8 @@ def train_index(
             f"收到 {mode!r}"
         )
     _println(
-        "[索引训练] exp=%s | version=%s | n_cpu=%s | mode=%s"
-        % (exp_name, version, n_cpu, mode),
+        "[索引训练] exp=%s | version=%s | n_cpu=%s | mode=%s | pitch_dir=%s | pitch_weight=%s"
+        % (exp_name, version, n_cpu, mode, pitch_dir, pitch_weight),
         exp_dir,
     )
 
@@ -513,6 +595,7 @@ def train_index(
                 _build_single_index(
                     exp_dir, version, n_cpu, mode, outside_root, seed,
                     exp_name, _flat, groups[sid], speaker_id=sid,
+                    pitch_dir=pitch_dir, pitch_weight=pitch_weight,
                 )
             )
         return result
@@ -520,6 +603,7 @@ def train_index(
     return _build_single_index(
         exp_dir, version, n_cpu, mode, outside_root, seed,
         exp_name, _flat, None, speaker_id=None,
+        pitch_dir=pitch_dir, pitch_weight=pitch_weight,
     )
 
 
@@ -568,11 +652,11 @@ def _link_outside(
 
 
 if __name__ == "__main__":
-    # python runtime/train/train_index.py <exp_name> <version> <outside_root> <n_cpu> [mode]
+    # python runtime/train/train_index.py <exp_name> <version> <outside_root> <n_cpu> [mode] [pitch_weight]
     if len(sys.argv) < 2:
         print(
             "用法: python runtime/train/train_index.py"
-            " <exp_name> <version> <outside_root> <n_cpu> [mode]"
+            " <exp_name> <version> <outside_root> <n_cpu> [mode] [pitch_weight]"
         )
         sys.exit(1)
     _exp_name = sys.argv[1]
@@ -580,6 +664,7 @@ if __name__ == "__main__":
     _outside = sys.argv[3] if len(sys.argv) > 3 else "assets/indices"
     _n_cpu = int(sys.argv[4]) if len(sys.argv) > 4 else 1
     _mode = sys.argv[5] if len(sys.argv) > 5 else "ivf"
+    _pitch_weight = float(sys.argv[6]) if len(sys.argv) > 6 else 0.0
     # 工作区语义（2026-10-01）：绝对路径（workspaces/<项目>/<任务>/exp）直接使用；
     # 其他（旧实验名）→ 报错，不再映射 logs/<exp>（logs/ 已废弃）
     if not os.path.isabs(_exp_name):
@@ -588,10 +673,16 @@ if __name__ == "__main__":
               "workspaces/<项目>/<任务>/exp" % _exp_name)
         sys.exit(1)
     _exp_dir = _exp_name
+    # pitch_weight > 0 时启用 769 维（768 特征 + 1 音高）
+    # 注意：必须用 2b-f0nsf（原始 Hz），不能用 2a_f0（mel bin index 1-255）
+    _pitch_dir = None
+    if _pitch_weight > 0.0:
+        _pitch_dir = os.path.join(_exp_dir, "2b-f0nsf")
     try:
         _path = train_index(
             _exp_dir, version=_version, n_cpu=_n_cpu, mode=_mode,
             outside_root=_outside,
+            pitch_dir=_pitch_dir, pitch_weight=_pitch_weight,
         )
         print("[索引训练] 完成：%s" % _path)
     except Exception:

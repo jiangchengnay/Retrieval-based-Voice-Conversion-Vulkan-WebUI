@@ -1,0 +1,48 @@
+// N-D permute (general, up to 4D): out = permute(src, perm).
+// Pure gather — no arithmetic, so bit-exact. One thread per output element.
+//   in_shape[0..ndim-1] = source dims; out_shape[i] = in_shape[perm[i]].
+// Decode output flat idx -> out multi-index -> gather src at the permuted
+// input offset (input strides computed from in_shape).
+//
+// Push: ndim, in_shape[4], perm[4] (10 u32). total = prod(in_shape) host-side.
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BS { float src[]; };
+layout(set = 0, binding = 1) buffer BD { float dst[]; };
+
+layout(push_constant) uniform PC {
+    uint ndim;
+    uint in_shape[4];
+    uint perm[4];
+    uint total;
+} pc;
+
+void main() {
+    const uint gid = gl_GlobalInvocationID.x;
+    if (gid >= pc.total) return;
+
+    // input strides (row-major): stride[k] = prod(in_shape[k+1..ndim-1])
+    uint istride[4];
+    istride[pc.ndim - 1u] = 1u;
+    for (int k = int(pc.ndim) - 2; k >= 0; --k) {
+        istride[uint(k)] = istride[uint(k) + 1u] * pc.in_shape[uint(k) + 1u];
+    }
+
+    // decompose gid into out multi-index; gather src at sum(o_i * istride[perm[i]])
+    uint off = 0u;
+    uint rem = gid;
+    // decompose from last dim to first
+    uint multi[4];
+    for (int i = int(pc.ndim) - 1; i >= 0; --i) {
+        const uint iu = uint(i);
+        const uint odim = pc.in_shape[pc.perm[iu]];   // out_shape[i]
+        multi[iu] = rem % odim;
+        rem /= odim;
+    }
+    for (uint i = 0u; i < pc.ndim; ++i) {
+        off += multi[i] * istride[pc.perm[i]];
+    }
+    dst[gid] = src[off];
+}

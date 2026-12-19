@@ -127,12 +127,14 @@ class FeatureInput:
         f0_bin: int = 256,
         f0_max: float = 1100.0,
         f0_min: float = 50.0,
+        interpolate_uv: bool = True,
     ):
         self.fs = int(sr)
         self.hop = int(hop)
         self.f0_bin = int(f0_bin)
         self.f0_max = float(f0_max)
         self.f0_min = float(f0_min)
+        self.interpolate_uv = bool(interpolate_uv)
         self.f0_mel_min = 1127 * np.log(1 + self.f0_min / 700)
         self.f0_mel_max = 1127 * np.log(1 + self.f0_max / 700)
         self.model_rmvpe = None  # 懒加载缓存
@@ -204,7 +206,7 @@ class FeatureInput:
         uv = f0 == 0
         if uv.all():
             raise ValueError("音高全部为0，该音频无意义")
-        if uv.any():
+        if uv.any() and getattr(self, "interpolate_uv", True):
             f0[uv] = np.interp(np.where(uv)[0], np.where(~uv)[0], f0[~uv])
 
         f0 = f0 * (2 ** (f0_up_key / 12.0))

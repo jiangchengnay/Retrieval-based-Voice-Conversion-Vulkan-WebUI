@@ -7,7 +7,7 @@
   （f/(200/3)）+ 高频对数段的分段 mel 刻度，三角滤波器按 librosa
   ``norm='slaney'`` **面积归一**（每通道能量近似常数，``enorm=2/(Hz 带宽)``）。
   该模式数值上与 ``librosa.filters.mel(sr, n_fft, n_mels, fmin, fmax, htk=False)``
-  逐元素一致（相对误差 <1e-6）。
+  逐元素一致（相对误差 <1e-6，见 tests_mel_index.py 对照）。
 
 - ``mel_spectrogram``：stft -> 功率谱 -> mel 矩阵乘，返回 [n_mels, n_frames] float32。
 - ``log_mel_spectrogram``：对 mel 谱做 log(clip(x, 2e-6))，供训练用
@@ -83,7 +83,7 @@ def mel_filter_bank(
         fmax: 最高频率（Hz，默认 sr/2）。
         htk: True 用 HTK 刻度（1127*ln(1+f/700)）+ 行和归一（默认，
             保持此前行为）；False 用 Slaney 刻度 + librosa 面积归一
-            （与上游 RVC 训练侧 mel 参数口径一致）。
+            （训练侧用，见 runtime/train/mel_processing.py）。
 
     Returns:
         float64 数组 [n_mels, n_fft//2+1]。

@@ -201,7 +201,7 @@ class Backend(ABC):
     字段名列表（跨轨互通位，见交接文档 §5 R5）：``backend_id / profile /
     policy / rtf_last``。
 
-    四类能力接口位（后端抽象建议稿，
+    四类能力接口位（R5 v0.2 建议稿，见 _diag/vk06_backend_abstraction.md，
     待双轨评审冻结、未决项 1）：BatchRunner 录制式批量 / 输出池复用 /
     GPU 常驻权重 / async 提交——本 ABC 提供**默认退化实现**的占位方法
     （``capabilities()`` / ``process_batch()`` / ``process_async()``），
@@ -267,7 +267,7 @@ class Backend(ABC):
         return self.profile.policy if self.profile is not None else ""
 
     # -- 四类能力接口位（R5 v0.2 建议稿，默认退化实现，零行为变更） ----------
-    # 后端抽象接口位；**待评审冻结**。
+    # 对应 _diag/vk06_backend_abstraction.md §3；**待双轨评审冻结、未决项 1**。
     # 全部为默认实现（非 abstractmethod）：不新增抽象方法，现有子类
     # （VulkanBackend/NumpyBackend）无需改动即可通过；子类按能力覆盖。
     def capabilities(self) -> dict:

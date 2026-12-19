@@ -7,7 +7,7 @@
   ``position``（单调递增），供前端 ``GET /logs?since=N`` 增量拉取。
 - ``capture_stdout()``：contextmanager，把 ``sys.stdout`` 替换为
   ``tee``（写入缓冲 + 保留终端输出），配合 ``api.py`` 里
-  VC/pipeline/batch 的执行块使用；
+  VC/pipeline/preprocess/extract/train_index/merge/batch 的执行块使用；
   支持嵌套（同线程递归/多线程交错都能正确还原，多线程共享同一缓冲，
   行间交错由调用方自然产生，日志查看器按行显示）。
 - ``write_line(text)``：直接写一行到缓冲（API 层用它写带前缀的

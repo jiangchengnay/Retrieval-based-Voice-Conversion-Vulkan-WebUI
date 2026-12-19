@@ -116,7 +116,7 @@ _THRESHOLD = 1024
 """小张量阈值：总元素数小于该值时直接用 numpy 计算，避免 GPU 往返开销。"""
 
 # 引擎计算 grid.x ≤ 驱动实测 maxComputeWorkGroupCount（Vulkan 规范只保证
-# 最小 65535；AMD Radeon Pro VII vulkaninfo 实测 = 4294967295 = 2^32-1），
+# 最小 65535；部分设备实测可达 2^32-1）。
 # 每 workgroup 256 线程。D2（性能攻坚）：旧上限 16.78M（65535*256）迫使
 # 长音频 dec 的 38s 级算子（ups/ResBlock）分段——每段一次 Python+ctypes
 # dispatch、BatchRunner 逐算子录制、数百次上传下载同步（dec GPU busy 仅
@@ -510,6 +510,52 @@ def _resolve_buf(pb: PersistentBuffer | None) -> int | None:
     return int(bid) if bid is not None else None
 
 
+
+_GRID_WORKGROUP_SIZE = 256
+_GRID_POINTS_MAX_FALLBACK = 1 << 31
+_GRID_POINTS_MAX = _GRID_POINTS_MAX_FALLBACK
+_GRID_MAX_WORKGROUP_COUNT = (1 << 31) // _GRID_WORKGROUP_SIZE
+_GRID_LIMITS_READY = False
+
+def _refresh_grid_limits(handle: int) -> None:
+    """从 DLL 查询设备 compute limits 并刷新分段阈值（失败则保留 fallback）。"""
+    global _GRID_POINTS_MAX, _GRID_MAX_WORKGROUP_COUNT, _GRID_LIMITS_READY
+    if _GRID_LIMITS_READY:
+        return
+    dll = _vulkan.dll
+    fn = getattr(dll, "rvc_device_limits", None)
+    if fn is None:
+        _GRID_LIMITS_READY = True
+        return
+    gx = ctypes.c_longlong(0)
+    gy = ctypes.c_longlong(0)
+    gz = ctypes.c_longlong(0)
+    inv = ctypes.c_longlong(0)
+    smem = ctypes.c_longlong(0)
+    try:
+        rc = int(fn(int(handle), ctypes.byref(gx), ctypes.byref(gy), ctypes.byref(gz), ctypes.byref(inv), ctypes.byref(smem)))
+    except Exception:
+        _GRID_LIMITS_READY = True
+        return
+    if rc != 0 or gx.value <= 0:
+        _GRID_LIMITS_READY = True
+        return
+    # 安全系数 0.95：留少量余量给实现差异；不超过 u32 安全范围。
+    max_count = int(min(gx.value, gy.value, gz.value))
+    safe_count = max(1, int(max_count * 0.95))
+    _GRID_MAX_WORKGROUP_COUNT = safe_count
+    _GRID_POINTS_MAX = safe_count * _GRID_WORKGROUP_SIZE
+    _GRID_LIMITS_READY = True
+    try:
+        import sys as _sys
+        print(
+            f"[runtime.vulkan_ops] grid limits: maxWorkgroupCount=({gx.value},{gy.value},{gz.value}) "
+            f"inv={inv.value} shared={smem.value} -> safe_count={safe_count} points_max={_GRID_POINTS_MAX}",
+            file=_sys.stderr,
+        )
+    except Exception:
+        pass
+
 class VulkanContext:
     """持有原生引擎句柄的 GPU 上下文（一个进程一个实例，惰性创建）。
 
@@ -526,6 +572,7 @@ class VulkanContext:
         if not _vulkan.has_dll:
             raise RuntimeError(f"rvc_core.dll 不可用: {_vulkan.dll_load_error}")
         self._handle = _vulkan.engine_create()
+        _refresh_grid_limits(self._handle)
         self._closed = False
         self._lock = threading.RLock()
         # 输出 buffer 池（perf(P1-6)）：_out_registry[buf] = 元素数，登记
@@ -848,7 +895,11 @@ class VulkanContext:
                 import traceback as _tb  # noqa: PLC0415
                 print(f"[DL-DBG] {_b} bytes shape={shape}", file=sys.stderr)
                 _tb.print_stack(limit=6, file=sys.stderr)
-        dst = np.zeros(n, dtype=np.float32)
+        # np.empty 而非 np.zeros：引擎 rvc_mem_download 写满 n 个 float
+        # （engine.zig memDownload 校验 want<=b.bytes 后 @memcpy 恰好 n*4 字节），
+        # 预置零纯属浪费——每步下载 ~1259 次、含 20MB×72/10MB×64 大块，
+        # 零填充约 2GB/步。bit-exact（全量覆写，未写部分不使用）。
+        dst = np.empty(n, dtype=np.float32)
         with self._lock:
             _vulkan._check(
                 _vulkan.dll.rvc_mem_download(
@@ -2069,8 +2120,15 @@ class BatchTensor:
         numpy 反向 bp 消费 BatchTensor 梯度时自动断链下载；GPU 链式 bp
         检测 ``isinstance(go, BatchTensor)`` 优先走 GPU 录制。
         """
-        self._runner.commit()
-        arr = self.numpy()
+        # 诊断 F1/F2：numpy() 已返回零数组且跳过 commit，此处直接复用
+        # （默认关闭，零回归）。
+        from runtime import diag_flags as _df  # noqa: PLC0415
+        if _df.enabled('F1') or _df.enabled('F2'):
+            _df.bump('F1' if _df.enabled('F1') else 'F2')
+            arr = np.zeros(self.shape, dtype=np.float32)
+        else:
+            self._runner.commit()
+            arr = self.numpy()
         if dtype is not None and np.dtype(dtype) != np.float32:
             return arr.astype(dtype)
         return arr
@@ -2083,6 +2141,11 @@ class BatchTensor:
     def ndim(self) -> int:
         """T-H7 链式：与 numpy 对齐（numpy bp 隐式使用 ndim 时自动可用）。"""
         return len(self.shape)
+
+    @property
+    def dtype(self):
+        """与 numpy 对齐：GPU buffer 恒为 float32。"""
+        return np.dtype(np.float32)
 
     def __getitem__(self, key):
         """T-H7 链式：numpy bp 切片消费 BatchTensor 时自动下载断链。"""
@@ -2209,6 +2272,12 @@ class BatchTensor:
         """
         if self._buf is None:
             raise RuntimeError("BatchTensor 已失效（batch 已 release）")
+        # 诊断 F1/F2：只把 numpy 消费换成零数组，跳过 commit/wait/download；
+        # 图执行与 AdamW 完全保留（默认关闭，零回归）。
+        from runtime import diag_flags as _df  # noqa: PLC0415
+        if _df.enabled('F1') or _df.enabled('F2'):
+            _df.bump('F1' if _df.enabled('F1') else 'F2')
+            return np.zeros(self.shape, dtype=np.float32)
         if not self._runner._committed:
             self._runner.commit()
         self._runner.wait()
@@ -2222,7 +2291,7 @@ class BatchTensor:
 
 class BatchRunner:
     """积累多次算子调用 → 一次 ``rvc_batch_commit``（一次 submit + 一次
-    fence-wait），把逐次调用的固定开销（AMD Radeon Pro VII 实测每调用
+    fence-wait），把逐次调用的固定开销（部分 Vulkan 设备上实测每调用
     8-25 ms 的 mutex+submit+同步等待）摊到整个批次上。
 
     用法::
@@ -3261,6 +3330,407 @@ class BatchRunner:
         o_id = self._alloc_output(rows * cols)
         return self._record(8, a_id, 0, o_id, (rows, cols), a_shape)
 
+    def softmax_backward(self, go, y) -> BatchTensor:
+        # op=46 (C 路线): out = y * (go - sum(go*y))，逐行（最后一维）。
+        # go/y 任意 [..., C]；返回与 y 同形的 BatchTensor（gx）。
+        go_id, go_shape, _ = self._resolve_input(go, "softmax_bwd go")
+        y_id, y_shape, _ = self._resolve_input(y, "softmax_bwd y")
+        if go_shape is None or y_shape is None:
+            raise ValueError("softmax_bwd 需要 go/y 形状")
+        if tuple(go_shape) != tuple(y_shape):
+            raise ValueError("softmax_bwd 形状不匹配: go=%s y=%s" % (go_shape, y_shape))
+        cols = int(y_shape[-1])
+        rows = int(np.prod(y_shape)) // cols
+        if rows < 1 or cols < 1:
+            raise ValueError("softmax_bwd 尺寸非法: %s" % (y_shape,))
+        o_id = self._alloc_output(rows * cols)
+        return self._record(
+            46, go_id, y_id, o_id,
+            (rows, cols, 0, 0, 0, 0, 0, 0, 0, o_id),
+            y_shape, tensor_buf=o_id)
+
+    def layer_norm_backward(self, go, x, gamma, eps: float = 1e-5):
+        # op=45 (C 路线): LayerNorm 反向（最后一维，biased 方差）。
+        # 返回 (gx, ggamma, gbeta) 三个 BatchTensor：
+        #   gx [..., C]（mode0）、ggamma [C]（mode1）、gbeta [C]（mode2）。
+        go_id, go_shape, _ = self._resolve_input(go, "layer_norm_bwd go")
+        x_id, x_shape, _ = self._resolve_input(x, "layer_norm_bwd x")
+        g_id, g_shape, _ = self._resolve_input(gamma, "layer_norm_bwd gamma")
+        if go_shape is None or x_shape is None:
+            raise ValueError("layer_norm_bwd 需要 go/x 形状")
+        if tuple(go_shape) != tuple(x_shape):
+            raise ValueError("layer_norm_bwd 形状不匹配: go=%s x=%s" % (go_shape, x_shape))
+        cols = int(x_shape[-1])
+        rows = int(np.prod(x_shape)) // cols
+        if rows < 1 or cols < 1:
+            raise ValueError("layer_norm_bwd 尺寸非法: %s" % (x_shape,))
+        if g_shape and int(g_shape[0]) != cols:
+            raise ValueError("layer_norm_bwd gamma 长度 %d != cols %d" % (int(g_shape[0]), cols))
+        eps_bits = _f32_bits(eps)
+        # RVC_TRAIN_BWD_F64=1：f64 累加 + numpy pairwise 序 → bit-exact（enc_p 红线用）。
+        # 默认 f32 快速变体（非 bit-exact）。（strip：容错 cmd 'set VAR=1 &&' 的尾空格）
+        use_f32 = 0 if os.environ.get("RVC_TRAIN_BWD_F64", "").strip() == "1" else 1
+        gx_id = self._alloc_output(rows * cols)
+        gx = self._record(
+            45, go_id, x_id, g_id,
+            (rows, cols, eps_bits, 0, 0, 0, 0, 0, 0, gx_id, use_f32),
+            x_shape, tensor_buf=gx_id)
+        gg_id = self._alloc_output(cols)
+        gg = self._record(
+            45, go_id, x_id, g_id,
+            (rows, cols, eps_bits, 1, 0, 0, 0, 0, 0, gg_id, use_f32),
+            (cols,), tensor_buf=gg_id)
+        gb_id = self._alloc_output(cols)
+        gb = self._record(
+            45, go_id, x_id, g_id,
+            (rows, cols, eps_bits, 2, 0, 0, 0, 0, 0, gb_id, use_f32),
+            (cols,), tensor_buf=gb_id)
+        return gx, gg, gb
+
+    def deweight_norm_backward(self, go, v, g, eps: float = 1e-12):
+        # op=48 (C 路线): weight_norm 重参数反向。
+        # n = ||v||_2 逐行；dot = <go, v> 逐行。
+        #   gv[o,i] = (g[o]/n)*go[o,i] - (g[o]/n^3)*v[o,i]*dot[o]  (mode0)
+        #   gg[o]   = dot[o] / n[o]                                   (mode1)
+        # go/v [O, cols]（cols=每行元素数）；g [O]。返回 (gv, gg)。
+        go_id, go_shape, _ = self._resolve_input(go, "deweight_norm_bwd go")
+        v_id, v_shape, _ = self._resolve_input(v, "deweight_norm_bwd v")
+        g_id, g_shape, _ = self._resolve_input(g, "deweight_norm_bwd g")
+        if go_shape is None or v_shape is None:
+            raise ValueError("deweight_norm_bwd 需要 go/v 形状")
+        if tuple(go_shape) != tuple(v_shape):
+            raise ValueError("deweight_norm_bwd 形状不匹配: go=%s v=%s" % (go_shape, v_shape))
+        O = int(go_shape[0])
+        cols = int(np.prod(go_shape)) // O
+        if O < 1 or cols < 1:
+            raise ValueError("deweight_norm_bwd 尺寸非法: %s" % (go_shape,))
+        if g_shape and int(np.prod(g_shape)) != O:
+            raise ValueError("deweight_norm_bwd g 元素数 %d != O %d" % (int(np.prod(g_shape)), O))
+        eps_bits = _f32_bits(eps)
+        # RVC_TRAIN_BWD_F64=1：f64 累加（对 numpy f64 参考）；默认 f32 快速变体。
+        use_f32 = 0 if os.environ.get("RVC_TRAIN_BWD_F64", "").strip() == "1" else 1
+        gv_id = self._alloc_output(O * cols)
+        gv = self._record(
+            48, go_id, v_id, g_id,
+            (O, cols, eps_bits, 0, use_f32, 0, 0, 0, 0, gv_id),
+            go_shape, tensor_buf=gv_id)
+        gg_id = self._alloc_output(O)
+        gg = self._record(
+            48, go_id, v_id, g_id,
+            (O, cols, eps_bits, 1, use_f32, 0, 0, 0, 0, gg_id),
+            (O,), tensor_buf=gg_id)
+        return gv, gg
+
+    def conv_t1d_backward(self, x, w, go, stride: int = 1, padding: int = 0,
+                          output_padding: int = 0, dilation: int = 1):
+        # op=47 (C 路线): conv_transpose1d 反向，对齐 nn_backward.conv_transpose1d_backward。
+        # x [B,C_in,L]，w [C_in,C_out,K]（PyTorch convT 布局），go [B,C_out,oL]。
+        # 返回 (gx, gw, gb) 三个 BatchTensor：gx[B,C_in,L]、gw[C_in,C_out,K]、gb[C_out]。
+        x_id, x_shape, _ = self._resolve_input(x, "conv_t1d_bwd x")
+        w_id, w_shape, _ = self._resolve_input(w, "conv_t1d_bwd w")
+        go_id, go_shape, _ = self._resolve_input(go, "conv_t1d_bwd go")
+        if x_shape is None or w_shape is None or go_shape is None:
+            raise ValueError("conv_t1d_bwd 需要 x/w/go 形状")
+        B, C_in, L = int(x_shape[0]), int(x_shape[1]), int(x_shape[2])
+        C_in2, C_out, K = int(w_shape[0]), int(w_shape[1]), int(w_shape[2])
+        if C_in != C_in2:
+            raise ValueError("conv_t1d_bwd 通道不匹配: x=%s w=%s" % (x_shape, w_shape))
+        stride = int(stride)
+        padding = int(padding)
+        output_padding = int(output_padding)
+        dilation = int(dilation)
+        if stride < 1 or padding < 0 or output_padding < 0 or dilation < 1 or K < 1:
+            raise ValueError("conv_t1d_bwd 参数非法")
+        oL = (L - 1) * stride - 2 * padding + dilation * (K - 1) + output_padding + 1
+        if oL <= 0:
+            raise ValueError("conv_t1d_bwd 输出长度非正 (oL=%d)" % oL)
+        if int(go_shape[2]) != oL:
+            raise ValueError("conv_t1d_bwd go 长度 %d != oL %d" % (int(go_shape[2]), oL))
+        pbase = (B, C_in, L, C_out, K, stride, padding, output_padding, dilation)
+        gx_id = self._alloc_output(B * C_in * L)
+        gx = self._record(
+            47, x_id, w_id, go_id,
+            pbase + (gx_id, 0),
+            (B, C_in, L), tensor_buf=gx_id)
+        gw_id = self._alloc_output(C_in * C_out * K)
+        gw = self._record(
+            47, x_id, w_id, go_id,
+            pbase + (gw_id, 1),
+            (C_in, C_out, K), tensor_buf=gw_id)
+        gb_id = self._alloc_output(C_out)
+        gb = self._record(
+            47, x_id, w_id, go_id,
+            pbase + (gb_id, 2),
+            (C_out,), tensor_buf=gb_id)
+        return gx, gw, gb
+
+    def permute(self, x, axes):
+        # op=49 (C 路线): N-D permute（通用 <=4D）。纯 gather，bit-exact。
+        # x 任意 <=4D；axes 为目标轴序（out.shape = tuple(x.shape[a] for a in axes)）。
+        x_id, x_shape, _ = self._resolve_input(x, "permute x")
+        if x_shape is None:
+            raise ValueError("permute 需要 x 形状")
+        ndim = len(x_shape)
+        if ndim < 1 or ndim > 4:
+            raise ValueError("permute 仅支持 1-4D，got ndim=%d" % ndim)
+        axes = tuple(int(a) for a in axes)
+        if len(axes) != ndim or sorted(axes) != list(range(ndim)):
+            raise ValueError("permute axes 非法: %s (ndim=%d)" % (axes, ndim))
+        in_shape = [1, 1, 1, 1]
+        perm = [0, 1, 2, 3]
+        for i, d in enumerate(x_shape):
+            in_shape[i] = int(d)
+        for i, a in enumerate(axes):
+            perm[i] = a
+        out_shape = tuple(int(x_shape[a]) for a in axes)
+        total = int(np.prod(x_shape))
+        o_id = self._alloc_output(total)
+        return self._record(
+            49, x_id, 0, o_id,
+            (ndim, in_shape[0], in_shape[1], in_shape[2], in_shape[3],
+             perm[0], perm[1], perm[2], perm[3], o_id),
+            out_shape, tensor_buf=o_id)
+
+    def _broadcast(self, a, b, op: int, name: str) -> BatchTensor:
+        # op50=add op51=mul：a 全张量，b 广播到 a（右对齐，每维 1 或相等）。
+        a_id, a_shape, _ = self._resolve_input(a, name + " a")
+        b_id, b_shape, _ = self._resolve_input(b, name + " b")
+        if a_shape is None or b_shape is None:
+            raise ValueError(name + " 需要 a/b 形状")
+        # numpy 广播语义：结果形状 = broadcast(a_shape, b_shape)。引擎要求"全张量"
+        # 侧做完整索引、另一侧广播。选形状 == 结果形状的一方作 full 侧（若两侧都
+        # 不是全形状——互补广播如 (3,1)+(1,4)——引擎不支持，抛错）。
+        try:
+            out_shape = tuple(int(d) for d in np.broadcast_shapes(tuple(a_shape), tuple(b_shape)))
+        except ValueError:
+            raise ValueError("%s 广播不兼容: a=%s b=%s" % (name, a_shape, b_shape))
+        ndim = len(out_shape)
+        if ndim < 1 or ndim > 4:
+            raise ValueError(name + " 仅支持 1-4D，got ndim=%d" % ndim)
+        if tuple(int(d) for d in a_shape) == out_shape:
+            full_id, bcast_id, bcast_shape = a_id, b_id, tuple(int(d) for d in b_shape)
+        elif tuple(int(d) for d in b_shape) == out_shape:
+            full_id, bcast_id, bcast_shape = b_id, a_id, tuple(int(d) for d in a_shape)
+        else:
+            raise ValueError(
+                "%s 需要一方为全张量形状 %s（got a=%s b=%s）" % (name, out_shape, a_shape, b_shape))
+        ash = [1, 1, 1, 1]
+        for i, d in enumerate(out_shape):
+            ash[ndim - len(out_shape) + i] = int(d)
+        bsh = [1, 1, 1, 1]
+        for i, d in enumerate(bcast_shape):
+            bsh[ndim - len(bcast_shape) + i] = int(d)
+        for i in range(ndim):
+            if bsh[i] != 1 and bsh[i] != ash[i]:
+                raise ValueError("%s 广播不兼容: a=%s b=%s" % (name, a_shape, b_shape))
+        total = int(np.prod(ash))
+        o_id = self._alloc_output(total)
+        return self._record(
+            op, full_id, bcast_id, o_id,
+            (ndim, ash[0], ash[1], ash[2], ash[3], bsh[0], bsh[1], bsh[2], bsh[3], o_id),
+            out_shape, tensor_buf=o_id)
+
+    def bcast_add(self, a, b) -> BatchTensor:
+        # op=50 (C 路线): 广播 add。a 全张量，b 广播到 a。纯逐元素 bit-exact。
+        return self._broadcast(a, b, 50, "bcast_add")
+
+    def bcast_mul(self, a, b) -> BatchTensor:
+        # op=51 (C 路线): 广播 mul。a 全张量，b 广播到 a。纯逐元素 bit-exact。
+        return self._broadcast(a, b, 51, "bcast_mul")
+
+    def pad(self, x, pad_l, pad_r, axis=-1, fill: float = 0.0) -> BatchTensor:
+        # op=52 (C 路线): 单轴常量 pad。out = pad(src, pad_l, pad_r, axis, fill)。
+        # 纯搬运，bit-exact。x 任意 <=4D。
+        x_id, x_shape, _ = self._resolve_input(x, "pad x")
+        if x_shape is None:
+            raise ValueError("pad 需要 x 形状")
+        ndim = len(x_shape)
+        if ndim < 1 or ndim > 4:
+            raise ValueError("pad 仅支持 1-4D，got ndim=%d" % ndim)
+        ax = int(axis)
+        if ax < 0:
+            ax += ndim
+        if ax < 0 or ax >= ndim:
+            raise ValueError("pad axis 非法: %d (ndim=%d)" % (axis, ndim))
+        pl = int(pad_l)
+        pr = int(pad_r)
+        if pl < 0 or pr < 0:
+            raise ValueError("pad pad_l/pad_r 须 >=0")
+        in_shape = [1, 1, 1, 1]
+        for i, d in enumerate(x_shape):
+            in_shape[i] = int(d)
+        out_shape = list(x_shape)
+        out_shape[ax] = int(out_shape[ax]) + pl + pr
+        total = int(np.prod(out_shape))
+        o_id = self._alloc_output(total)
+        return self._record(
+            52, x_id, 0, o_id,
+            (ndim, ax, pl, pr, in_shape[0], in_shape[1], in_shape[2], in_shape[3],
+             _f32_bits(fill), o_id),
+            tuple(out_shape), tensor_buf=o_id)
+
+    def slice(self, x, start, stop, axis=-1) -> BatchTensor:
+        # op=53 (C 路线): 单轴 slice forward。out = src[..., start:stop, ...]。
+        # 纯搬运，bit-exact。x 任意 <=4D。stop=None 表示到该轴末尾。
+        x_id, x_shape, _ = self._resolve_input(x, "slice x")
+        if x_shape is None:
+            raise ValueError("slice 需要 x 形状")
+        ndim = len(x_shape)
+        if ndim < 1 or ndim > 4:
+            raise ValueError("slice 仅支持 1-4D，got ndim=%d" % ndim)
+        ax = int(axis)
+        if ax < 0:
+            ax += ndim
+        if ax < 0 or ax >= ndim:
+            raise ValueError("slice axis 非法: %d (ndim=%d)" % (axis, ndim))
+        dim = int(x_shape[ax])
+        s = int(start)
+        e = int(stop) if stop is not None else dim
+        if s < 0 or e > dim or e <= s:
+            raise ValueError("slice 范围非法: start=%d stop=%d dim=%d" % (s, e, dim))
+        out_len = e - s
+        in_shape = [1, 1, 1, 1]
+        for i, d in enumerate(x_shape):
+            in_shape[i] = int(d)
+        out_shape = list(x_shape)
+        out_shape[ax] = out_len
+        total = int(np.prod(out_shape))
+        o_id = self._alloc_output(total)
+        return self._record(
+            53, x_id, 0, o_id,
+            (ndim, ax, s, in_shape[0], in_shape[1], in_shape[2], in_shape[3],
+             out_len, 0, o_id),
+            tuple(out_shape), tensor_buf=o_id)
+
+    def embed(self, ids, table, buf_table=None) -> BatchTensor:
+        # op=54 (C 路线): embedding 查表（batch）。纯 gather，bit-exact。
+        # ids 任意形状 int；table [V,E]；返回 ids.shape+[E]。越界/负索引由调用方保证。
+        ids_arr = np.asarray(ids)
+        if not np.issubdtype(ids_arr.dtype, np.integer):
+            raise TypeError("embed ids 须为整数数组")
+        if ids_arr.size == 0:
+            raise ValueError("embed ids 不能为空")
+        if int(ids_arr.min()) < 0:
+            raise ValueError("embed ids 须非负")
+        table_id, t_shape, _ = self._resolve_input(table, "embed table", buf_table)
+        if t_shape is None or len(t_shape) != 2:
+            raise ValueError("embed table 须为 2D")
+        V, E = int(t_shape[0]), int(t_shape[1])
+        if int(ids_arr.max()) >= V:
+            raise ValueError("embed ids 越界: max=%d >= V=%d" % (int(ids_arr.max()), V))
+        # ids 作为 int32 上传（engine 当不透明字节处理）
+        ids32 = np.ascontiguousarray(ids_arr, dtype=np.int32)
+        ids_id, _, _ = self._resolve_input(ids32.view(np.float32), "embed ids")
+        n = int(ids_arr.size)
+        o_id = self._alloc_output(n * E)
+        return self._record(
+            54, ids_id, table_id, o_id,
+            (n, V, E, 0, 0, 0, 0, 0, 0, o_id),
+            tuple(ids_arr.shape) + (E,), tensor_buf=o_id)
+
+    def matmul_batched_tb(self, a, b) -> BatchTensor:
+        # op=55 (C 路线): batched trans_b matmul。C[b] = A[b] @ B[b]^T。
+        # a [batch, M, K]，b [batch, N, K]，返回 [batch, M, N]。含算术，
+        # 累加序与 op1 matmul 同（k-blocked），与 CPU numpy f64 ≤1e-6。
+        a_id, a_shape, _ = self._resolve_input(a, "matmul_batched_tb a")
+        b_id, b_shape, _ = self._resolve_input(b, "matmul_batched_tb b")
+        if a_shape is None or b_shape is None:
+            raise ValueError("matmul_batched_tb 需要 a/b 形状")
+        if len(a_shape) != 3 or len(b_shape) != 3:
+            raise ValueError("matmul_batched_tb 须为 3D [batch,·,·]")
+        batch = int(a_shape[0])
+        if int(b_shape[0]) != batch:
+            raise ValueError("matmul_batched_tb batch 不匹配: a=%s b=%s" % (a_shape, b_shape))
+        M, K = int(a_shape[1]), int(a_shape[2])
+        N, K2 = int(b_shape[1]), int(b_shape[2])
+        if K != K2:
+            raise ValueError("matmul_batched_tb K 不匹配: a=%s b=%s" % (a_shape, b_shape))
+        total = batch * M * N
+        if total > _GRID_POINTS_MAX:
+            raise RuntimeError("vulkan_batch_too_large: matmul_batched_tb %d 超上限" % total)
+        o_id = self._alloc_output(total)
+        return self._record(
+            55, a_id, b_id, o_id,
+            (batch, M, K, N, 0, 0, 0, 0, 0, o_id),
+            (batch, M, N), tensor_buf=o_id)
+
+    def exp(self, x) -> BatchTensor:
+        # op=57 (C 路线): 逐元素 exp。out = exp(x)。transcendental，vs CPU
+        # libm 不逐位（~1 ULP），验收用容差。x 任意连续，按 1D 元素处理。
+        x_id, x_shape, _ = self._resolve_input(x, "exp x")
+        if x_shape is None:
+            raise ValueError("exp 需要 x 形状")
+        n = int(np.prod(x_shape))
+        if n == 0:
+            raise ValueError("exp 空张量")
+        o_id = self._alloc_output(n)
+        return self._record(
+            57, x_id, 0, o_id,
+            (n, 0, 0, 0, 0, 0, 0, 0, 0, o_id),
+            tuple(x_shape), tensor_buf=o_id)
+
+    def concat(self, a, b, axis=1) -> BatchTensor:
+        # op=58 (C 路线): 沿 axis 拼接。out = concat(a, b, axis)。纯搬运，
+        # bit-exact。a/b 同 ndim（<=4D），除 axis 外形状须一致。
+        a_id, a_shape, _ = self._resolve_input(a, "concat a")
+        b_id, b_shape, _ = self._resolve_input(b, "concat b")
+        if a_shape is None or b_shape is None:
+            raise ValueError("concat 需要 a/b 形状")
+        if len(a_shape) != len(b_shape):
+            raise ValueError("concat a/b ndim 不同: %s vs %s" % (a_shape, b_shape))
+        ndim = len(a_shape)
+        if ndim < 1 or ndim > 4:
+            raise ValueError("concat 仅支持 1-4D，got ndim=%d" % ndim)
+        ax = int(axis)
+        if ax < 0:
+            ax += ndim
+        if ax < 0 or ax >= ndim:
+            raise ValueError("concat axis 非法: %d (ndim=%d)" % (axis, ndim))
+        for i in range(ndim):
+            if i != ax and int(a_shape[i]) != int(b_shape[i]):
+                raise ValueError("concat 非 axis 维须一致: a=%s b=%s axis=%d" % (a_shape, b_shape, ax))
+        out_shape = list(int(d) for d in a_shape)
+        out_shape[ax] = int(a_shape[ax]) + int(b_shape[ax])
+        ash = [1, 1, 1, 1]
+        bsh = [1, 1, 1, 1]
+        for i in range(ndim):
+            ash[i] = int(a_shape[i])
+            bsh[i] = int(b_shape[i])
+        total = int(np.prod(out_shape))
+        if total > _GRID_POINTS_MAX:
+            raise RuntimeError("vulkan_batch_too_large: concat %d 超上限" % total)
+        o_id = self._alloc_output(total)
+        return self._record(
+            58, a_id, b_id, o_id,
+            (ndim, ax, ash[0], ash[1], ash[2], ash[3],
+             bsh[0], bsh[1], bsh[2], bsh[3], o_id),
+            tuple(out_shape), tensor_buf=o_id)
+
+    def flip(self, x, axis=1) -> BatchTensor:
+        # op=59 (C 路线): 沿 axis 反转。out = flip(x, axis)。纯搬运，bit-exact。
+        x_id, x_shape, _ = self._resolve_input(x, "flip x")
+        if x_shape is None:
+            raise ValueError("flip 需要 x 形状")
+        ndim = len(x_shape)
+        if ndim < 1 or ndim > 4:
+            raise ValueError("flip 仅支持 1-4D，got ndim=%d" % ndim)
+        ax = int(axis)
+        if ax < 0:
+            ax += ndim
+        if ax < 0 or ax >= ndim:
+            raise ValueError("flip axis 非法: %d (ndim=%d)" % (axis, ndim))
+        sh = [1, 1, 1, 1]
+        for i in range(ndim):
+            sh[i] = int(x_shape[i])
+        total = int(np.prod(x_shape))
+        if total > _GRID_POINTS_MAX:
+            raise RuntimeError("vulkan_batch_too_large: flip %d 超上限" % total)
+        o_id = self._alloc_output(total)
+        return self._record(
+            59, x_id, 0, o_id,
+            (ndim, ax, sh[0], sh[1], sh[2], sh[3], 0, 0, 0, o_id),
+            tuple(x_shape), tensor_buf=o_id)
+
     def layer_norm(self, x, gamma, beta, eps: float = 1e-5,
                    buf_gamma=None, buf_beta=None) -> BatchTensor:
         """录制 LayerNorm（op=9）：x 任意 ``[..., C]`` 对最后一维归一。
@@ -4202,10 +4672,12 @@ def conv1d_backward_gpu(x, w, grad_out, stride=1, padding=0, dilation=1,
             # bp 也省 2 次录制。
             gb = None
             if b is not None:
-                gb = np.asarray(go, np.float32).sum(axis=(0, 2)).astype(dt)
+                gb_src = go if isinstance(go, np.ndarray) else np.asarray(go, np.float32)
+                gb = gb_src.sum(axis=(0, 2)).astype(np.float32 if dt == np.float32 else dt)
             if os.environ.get("RVC_TRAIN_C1D_CG", "1") == "1":
+                x_src = x if isinstance(x, (np.ndarray, BatchTensor)) else np.asarray(x, np.float32)
                 gx_t, gw_t, _ = conv1d_groups_backward_gpu(
-                    np.asarray(x, np.float32), w_f32, go_f, 1,
+                    x_src, w_f32, go_f, 1,
                     stride=stride, padding=pad_l, dilation=dilation,
                     b=None, br=br, buf_w=buf_w, wtag=wtag)
                 return (gx_t, gw_t, gb)
@@ -4448,7 +4920,12 @@ def _maybe_cast(a, dt):
 
 def _fdtype_dt(*arrays):
     """与 nn_backward._fdtype 一致的浮点 dtype 判定。"""
-    dts = [np.asarray(a).dtype for a in arrays]
+    dts = []
+    for a in arrays:
+        dt = getattr(a, "dtype", None)
+        if dt is None:
+            dt = np.asarray(a).dtype
+        dts.append(np.dtype(dt))
     fd = [d for d in dts if np.issubdtype(d, np.floating)]
     return np.result_type(*fd) if fd else np.float32
 
@@ -4798,6 +5275,7 @@ def _conv_t1d_split_gpu(ctx, x, w, b_arr, stride, padding, output_padding,
             # 列坐标映射，故公式中**不得**出现 op）。
             # BUG-001 修复：旧式 il_lo/il_hi 误减 op，使非末尾切分块少取末尾
             # tap，块最后一列输出错位（op≠0 且触发切分时 max|Δ|~1.3）。
+            # 旧代码还曾误用 +2p（漏块尾 tap），本次一并纠正为单 padding。
             il_lo = max(0, -(-(ow0 + p - (K - 1) * d) // s))  # ceil 整除
             il_hi = min(L - 1, (ow1 - 1 + p) // s)
             il_lo = max(0, min(il_lo, L - 1))

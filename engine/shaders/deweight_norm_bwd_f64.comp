@@ -1,0 +1,79 @@
+// op56 deweight_norm backward F64 (high-precision optional mode).
+// Identical math to op48 but reductions accumulate in float64 (matches the
+// numpy f64 reference exactly). Enabled by RVC_TRAIN_BWD_F64=1; default path
+// uses op48 (f32).
+//   n = ||v||_2 per row (clamped to eps); dot = <go, v> per row
+//   mode 0 (gv): gv[o,i] = (g[o]/n)*go[o,i] - (g[o]/n^3)*v[o,i]*dot[o]
+//   mode 1 (gg): gg[o]   = dot[o] / n[o]
+// a=go [O,cols], b=v [O,cols], c=g [O]. Reductions in float64, results cast f32.
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float64 : enable
+
+#define RVC_NORM_TILE 256
+
+layout(local_size_x = RVC_NORM_TILE, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BGO { float go[]; };  // [O, cols]
+layout(set = 0, binding = 1) readonly buffer BV  { float v[]; };   // [O, cols]
+layout(set = 0, binding = 2) readonly buffer BG  { float g[]; };   // [O]
+layout(set = 0, binding = 3) buffer BO { float out_data[]; };      // gv[O,cols] / gg[O]
+
+layout(push_constant) uniform PC {
+    uint O;
+    uint cols;
+    uint eps_bits;
+    uint mode;
+} pc;
+
+shared double sh_n[RVC_NORM_TILE];
+shared double sh_d[RVC_NORM_TILE];
+
+void main() {
+    const uint lid = gl_LocalInvocationID.x;
+    const double eps = double(uintBitsToFloat(pc.eps_bits));
+
+    if (pc.mode == 0u) {
+        const uint row = gl_GlobalInvocationID.y
+                       + gl_GlobalInvocationID.z * 65535u;
+        if (row >= pc.O) return;
+        const uint base = row * pc.cols;
+
+        double nn = 0.0lf;
+        double dd = 0.0lf;
+        for (uint i = lid; i < pc.cols; i += RVC_NORM_TILE) {
+            const double vv = double(v[base + i]);
+            nn += vv * vv;
+            dd += double(go[base + i]) * vv;
+        }
+        sh_n[lid] = nn;
+        sh_d[lid] = dd;
+        barrier();
+        for (uint d = RVC_NORM_TILE / 2u; d > 0u; d >>= 1u) {
+            if (lid < d) { sh_n[lid] += sh_n[lid + d]; sh_d[lid] += sh_d[lid + d]; }
+            barrier();
+        }
+        const double n = max(sqrt(sh_n[0]), eps);
+        const double dot = sh_d[0];
+        const double g = double(g[row]);
+        const double c1 = g / n;
+        const double c2 = g / (n * n * n) * dot;
+
+        for (uint i = lid; i < pc.cols; i += RVC_NORM_TILE) {
+            out_data[base + i] = float(c1 * double(go[base + i]) - c2 * double(v[base + i]));
+        }
+        return;
+    }
+
+    const uint o = gl_GlobalInvocationID.x;
+    if (o >= pc.O) return;
+    const uint base = o * pc.cols;
+    double nn = 0.0lf;
+    double dd = 0.0lf;
+    for (uint i = 0u; i < pc.cols; ++i) {
+        const double vv = double(v[base + i]);
+        nn += vv * vv;
+        dd += double(go[base + i]) * vv;
+    }
+    const double n = max(sqrt(nn), eps);
+    out_data[o] = float(dd / n);
+}

@@ -1,0 +1,43 @@
+// Flip along ONE axis: out = flip(src, axis). Pure gather/copy — bit-exact.
+// One thread per element. 语义 = numpy np.flip(x, axis)。
+//   src axis-coord = shape[axis] - 1 - out axis-coord
+//
+// Push: ndim, axis, shape[4], total  (7 u32)
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BS { float src[]; };
+layout(set = 0, binding = 1) buffer BO { float dst[]; };
+
+layout(push_constant) uniform PC {
+    uint ndim;
+    uint axis;
+    uint shape[4];
+    uint total;
+} pc;
+
+void main() {
+    const uint gid = gl_GlobalInvocationID.x;
+    if (gid >= pc.total) return;
+
+    // decompose gid -> multi-index (out == src shape, row-major)
+    uint multi[4];
+    uint rem = gid;
+    for (int i = int(pc.ndim) - 1; i >= 0; --i) {
+        const uint iu = uint(i);
+        multi[iu] = rem % pc.shape[iu];
+        rem /= pc.shape[iu];
+    }
+    // flip axis coordinate
+    multi[pc.axis] = pc.shape[pc.axis] - 1u - multi[pc.axis];
+    // flat offset (row-major)
+    uint off = 0u;
+    uint stride = 1u;
+    for (int i = int(pc.ndim) - 1; i >= 0; --i) {
+        const uint iu = uint(i);
+        off += multi[iu] * stride;
+        stride *= pc.shape[iu];
+    }
+    dst[gid] = src[off];
+}

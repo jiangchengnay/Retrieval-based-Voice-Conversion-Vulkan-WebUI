@@ -42,7 +42,8 @@ void main() {
     }
     const float g1 = b[b_idx];
     const float g2 = b[b_idx + hlg];
-    const float t = tanh(a[i] + g1);
+    // tanh 饱和保护（同 gating.comp，防溢出 nan；|x|>15 已饱和到 ±1）
+    const float t = tanh(clamp(a[i] + g1, -15.0, 15.0));
     const float s = sigmoidf(a[i + pc.n] + g2);
     const float gg = go[i];
     g[i] = gg * s * (1.0 - t * t);

@@ -825,23 +825,22 @@ class RMVPE:
         w2f = _vw._weights.get("rmvpe." + prefix + ".conv.3.weight")
         t0a = _vw._weights.get("rmvpe." + prefix + ".conv.0.bias")
         t1a = _vw._weights.get("rmvpe." + prefix + ".conv.3.bias")
-        # 残差副本（入口 x 即将被第一个 conv2d 消费）
-        rb = br.copy(xbt)
         y = br.conv2d(xbt, None, t0a, stride=1, padding=1,
                       buf_w=w0f)  # conv+BN 融合（w 常驻）
-        br.tensor_done(xbt)
         y = br.relu(y)
         y = br.conv2d(y, None, t1a, stride=1, padding=1, buf_w=w2f)
         y = br.relu(y)
-        # 残差：shortcut 卷积或恒等（用副本）
+        # 残差：shortcut 卷积或恒等。xbt 未被 conv2d 改写（conv2d 读输入、
+        # 写新输出），直接用它作残差，省掉原先每块一次的 copy dispatch 与
+        # 一份同尺寸 buffer（数值完全等价：copy 是精确复制）。
         if prefix + ".shortcut.weight" in ckpt:
             ws = _vw._weights.get("rmvpe." + prefix + ".shortcut.weight")
             bs = _vw._weights.get("rmvpe." + prefix + ".shortcut.bias")
-            y = br.add_inplace(y, br.conv2d(rb, None, bs, stride=1, padding=0,
+            y = br.add_inplace(y, br.conv2d(xbt, None, bs, stride=1, padding=0,
                                             buf_w=ws))
         else:
-            y = br.add_inplace(y, rb)
-        br.tensor_done(rb)
+            y = br.add_inplace(y, xbt)
+        br.tensor_done(xbt)
         return y
 
     @staticmethod

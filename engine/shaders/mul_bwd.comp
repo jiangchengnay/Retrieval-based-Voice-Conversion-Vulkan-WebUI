@@ -1,7 +1,7 @@
 // mul backward — one shader, two modes (BatchEntry binds <=4 buffers):
 //   mode 0: ga = go * b   (a 的梯度)
 //   mode 1: gb = go * a   (b 的梯度)
-// 逐元素一线程（f32）。
+// 语义与 runtime/nn_backward.mul_backward 一致（f32）。逐元素一线程。
 #version 450
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;

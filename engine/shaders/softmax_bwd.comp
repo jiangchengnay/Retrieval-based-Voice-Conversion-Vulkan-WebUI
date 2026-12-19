@@ -1,0 +1,48 @@
+// op46 softmax backward: for each row of go/y[rows, cols]:
+//   s = sum(go * y);  out = y * (go - s)
+// One workgroup (256 threads) per row; tree-reduce the row dot through
+// shared memory. Row index = gid.y + gid.z*65535 (z-split for rows>65535);
+// the single-call path dispatches gz=1.
+#version 450
+
+#define RVC_NORM_TILE 256
+
+layout(local_size_x = RVC_NORM_TILE, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BGO { float go[]; };  // [rows, cols]
+layout(set = 0, binding = 1) readonly buffer BY  { float y[]; };   // [rows, cols]
+layout(set = 0, binding = 2) buffer BO { float out_data[]; };      // [rows, cols]
+
+layout(push_constant) uniform PC {
+    uint rows;
+    uint cols;
+} pc;
+
+shared float sh_dot[RVC_NORM_TILE];
+
+void main() {
+    const uint lid = gl_LocalInvocationID.x;
+    const uint row = gl_GlobalInvocationID.y
+                   + gl_GlobalInvocationID.z * 65535u;
+    if (row >= pc.rows) return;
+
+    const uint base = row * pc.cols;
+
+    // Pass 1: sum(go * y)
+    float s = 0.0;
+    for (uint i = lid; i < pc.cols; i += RVC_NORM_TILE) {
+        s += go[base + i] * y[base + i];
+    }
+    sh_dot[lid] = s;
+    barrier();
+    for (uint d = RVC_NORM_TILE / 2u; d > 0u; d >>= 1u) {
+        if (lid < d) sh_dot[lid] += sh_dot[lid + d];
+        barrier();
+    }
+    const float dot = sh_dot[0];
+
+    // Pass 2: write y * (go - dot)
+    for (uint i = lid; i < pc.cols; i += RVC_NORM_TILE) {
+        out_data[base + i] = y[base + i] * (go[base + i] - dot);
+    }
+}

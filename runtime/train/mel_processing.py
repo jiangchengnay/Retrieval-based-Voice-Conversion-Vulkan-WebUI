@@ -124,21 +124,39 @@ def spectrogram_torch(
     if pad < 0:
         raise ValueError(f"n_fft ({n_fft}) 必须 >= hop_size ({hop_size})")
 
-    specs = []
-    for b in range(y.shape[0]):
-        x = _reflect_pad(y[b], pad)
-        if center:  # 同 torch.stft(center=True)：额外再 pad n_fft//2
-            x = _reflect_pad(x, n_fft // 2)
-        n = len(x)
-        n_frames = 1 + (n - n_fft) // hop_size
-        if n_frames <= 0:
-            raise ValueError(f"信号过短：n_frames={n_frames}（len={n}, n_fft={n_fft}）")
-        idx = np.arange(n_fft)[None, :] + hop_size * np.arange(n_frames)[:, None]
-        frames = (x[idx] * w[None, :]).astype(np.float32)
-        S = np.fft.rfft(frames, n=n_fft, axis=1).T  # complex64 [n_fft//2+1, F]
-        mag = np.sqrt(S.real ** 2 + S.imag ** 2 + 2e-7)
-        specs.append(mag.astype(np.float32))
-    return np.stack(specs, axis=0)
+    # K-284 env 开关：RVC_SPEC_BATCH=0 回退原逐样本 rfft（A/B 用）。
+    import os as _os  # noqa: PLC0415
+    if _os.environ.get('RVC_SPEC_BATCH', '1') == '0':
+        specs = []
+        for b in range(y.shape[0]):
+            x0 = _reflect_pad(y[b], pad)
+            if center:
+                x0 = _reflect_pad(x0, n_fft // 2)
+            n0 = len(x0)
+            nf0 = 1 + (n0 - n_fft) // hop_size
+            if nf0 <= 0:
+                raise ValueError('信号过短')
+            idx0 = np.arange(n_fft)[None, :] + hop_size * np.arange(nf0)[:, None]
+            fr0 = (x0[idx0] * w[None, :]).astype(np.float32)
+            S0 = np.fft.rfft(fr0, n=n_fft, axis=1).T
+            mag0 = np.sqrt(S0.real ** 2 + S0.imag ** 2 + 2e-7)
+            specs.append(mag0.astype(np.float32))
+        return np.stack(specs, axis=0)
+    # 批量 rfft：一次 [B, n_frames, n_fft] 替代 for b in range(B) 逐样本
+    # rfft（batch 维未并行点）。逐位等价：_diag/spec_batch_equiv.py 8组 maxabs=0。
+    B = y.shape[0]
+    x = np.pad(y, ((0, 0), (pad, pad)), mode='reflect')
+    if center:
+        x = np.pad(x, ((0, 0), (n_fft // 2, n_fft // 2)), mode='reflect')
+    n = x.shape[1]
+    n_frames = 1 + (n - n_fft) // hop_size
+    if n_frames <= 0:
+        raise ValueError(f"信号过短：n_frames={n_frames}（len={n}, n_fft={n_fft}）")
+    idx = np.arange(n_fft)[None, :] + hop_size * np.arange(n_frames)[:, None]
+    frames = x[:, idx] * w[None, None, :]
+    S = np.fft.rfft(frames, n=n_fft, axis=2)  # [B, F, n_fft//2+1]
+    mag = np.sqrt(S.real ** 2 + S.imag ** 2 + 2e-7)
+    return mag.transpose(0, 2, 1).astype(np.float32)
 
 
 def spec_to_mel_torch(

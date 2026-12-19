@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""运行时配置层：去 torch/cuda_graph/torch_directml 依赖的纯 Python 配置。
+"""运行时配置层：替代 configs/config.py（去 torch/cuda_graph/torch_directml 依赖）。
 
 属性与 RVC 原版 Config 对齐（device/dtype/is_half/x_pad/x_query/x_center/x_max/
 preprocess_per/json_config/python_cmd/listen_port/noparallel...），供移植后的

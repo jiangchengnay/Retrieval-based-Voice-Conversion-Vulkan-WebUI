@@ -26,6 +26,14 @@
 // not in the backward gx path) — has_bias is kept as a 0 field so the push
 // constant layout stays aligned with the conv_t1d family, and binding 2
 // (b[]) is bound to a shared zero buffer that is never read.
+//
+// RVC_WT=1 变体：权重由调用方预转置成 [C_in*KH*KW, C_out] 连续布局，
+// sW 的 gather 变成 `w2[gk'*C_out + co]`。原布局下相邻 gk'（相邻 ci）在
+// 内存里隔着 C_out*KH*KW 个 float（layer4 = 20KB），一个 warp 的 16 个
+// ci lane 落在 16 条不同的 cacheline 上 → 放大读取。转置后相邻 co 连续，
+// warp 读 2~4 条 64~128B 段即可覆盖。
+// **归约顺序完全不变**（sW[r][cc] 的语义、kk 的遍历顺序都没动），只是
+// 「哪个 lane 搬哪个元素」变了 → 输出逐位一致。转置成本由调用方计入。
 
 #version 450
 
@@ -146,15 +154,26 @@ void main() {
         // (No vec4: consecutive gk' are C_out*KH*KW floats apart in memory.)
         for (uint t = 0u; t < RPT; t++) {
             const uint e = tid + t * 256u;  // 0..TILE*16-1
+#ifdef RVC_WT
+            // 转置布局 [gk'][C_out]：lane 沿着 co 排（连续地址），
+            // 一个 warp 覆盖 2 个 gk' × 16~32 个 co → 合并读取。
+            const uint r = e % uint(RVC_TILE);      // co row in tile
+            const uint cc = e / uint(RVC_TILE);     // gk' col in block
+#else
             const uint r = e >> 4u;         // co row in tile
             const uint cc = e & 15u;        // gk' col in block
+#endif
             const uint co = coBase + r;
             const uint gk = kt + cc;
             if (co < pc.C_out && gk < Kdim) {
+#ifdef RVC_WT
+                sW[r][cc] = w[gk * pc.C_out + co];
+#else
                 const uint ci = gk % pc.C_in;
                 const uint kw = (gk / pc.C_in) % pc.KW;
                 const uint kh = gk / (pc.C_in * pc.KW);
                 sW[r][cc] = w[(ci * pc.C_out + co) * (pc.KH * pc.KW) + kh * pc.KW + kw];
+#endif
             } else {
                 sW[r][cc] = 0.0;
             }

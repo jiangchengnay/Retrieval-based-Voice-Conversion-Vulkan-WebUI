@@ -6,6 +6,7 @@ rem  Usage:
 rem    rvc.cmd                start WebUI backend (port 7865)
 rem    rvc.cmd webui          same as above
 rem    rvc.cmd cli [args]     run CLI (pass --help for options)
+rem    rvc.cmd realtime       start realtime GUI (audio device needed)
 rem    rvc.cmd check          verify engine DLL + backend probe
 rem    rvc.cmd help           show this help
 rem
@@ -55,6 +56,7 @@ if errorlevel 1 (
 if /i "%MODE%"=="check"    goto :check
 if /i "%MODE%"=="help"     goto :help
 if /i "%MODE%"=="cli"      goto :cli
+if /i "%MODE%"=="realtime" goto :realtime
 if /i "%MODE%"=="webui"    goto :webui
 echo [ERROR] unknown mode: %MODE%   ^(see "rvc.cmd help"^)
 exit /b 2
@@ -70,18 +72,22 @@ pause
 exit /b 0
 
 :help
+echo Usage: rvc.cmd [webui^|cli^|realtime^|check^|help]
 echo   webui     start WebUI backend at http://127.0.0.1:7865
 echo   cli       run command-line inference (runtime.cli --help)
+echo   realtime  start realtime voice-changer GUI
 echo   check     verify engine DLL and probe vulkan backend
 echo   help      show this message
 echo.
-echo Docs: see README.md in this package.
+echo Docs: see docs\cn\faq.md and README.md in this package.
 exit /b 0
 
 :cli
 %PY% -m runtime.cli %~2 %~3 %~4 %~5 %~6 %~7 %~8 %~9
 exit /b %errorlevel%
 
+:realtime
+%PY% -m runtime.realtime_gui
 exit /b %errorlevel%
 
 :webui
@@ -92,4 +98,3 @@ echo   Close this window or press Ctrl+C to stop
 echo ============================================================
 %PY% -m runtime.api --port 7865 --open
 exit /b %errorlevel%
-

@@ -453,6 +453,7 @@ class VC:
         slice_length=0,
         retrieval_mode="ivf",
         brute_mix=0.0,
+        range_adapt=None,
     ):
         """单文件变声（对齐原版 vc_single 主流程；format 仅作签名兼容）。
 
@@ -477,6 +478,18 @@ class VC:
         返回:
             ``("转换成功", (tgt_sr, audio_int16))``；失败抛异常。
         """
+        # P3 三层校准（默认关 RVC_CALIBRATE=0，零开销；启用时首次全量基准
+        # + 推理前轻量复查，退出前记录实时耗时供上层策略消费）。
+        import time as _t
+        from runtime import calibrate  # noqa: PLC0415
+
+        _cal_t0 = _t.perf_counter()
+        if calibrate.enabled():
+            _cal_fp = calibrate.load_fingerprint()
+            if _cal_fp is None:
+                calibrate.calibrate(full=True)
+            else:
+                calibrate.light_recheck()
         if self.net_g is None or self.pipeline is None:
             raise RuntimeError("模型未加载：请先调用 get_vc(sid) 选择模型")
         if input_audio_path is None:
@@ -528,6 +541,7 @@ class VC:
                 slice_length=slice_length,
                 retrieval_mode=retrieval_mode,
                 brute_mix=brute_mix,
+                range_adapt=range_adapt,
             )
         finally:
             from runtime import vulkan_ops as _vo  # noqa: PLC0415

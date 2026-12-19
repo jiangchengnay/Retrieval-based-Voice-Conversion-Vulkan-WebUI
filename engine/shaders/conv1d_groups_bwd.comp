@@ -106,31 +106,60 @@ void main() {
         for (; og + 1u < O_g; og += 2u) {
             const uint o0 = g * O_g + og;
             const uint o1 = o0 + 1u;
-            for (uint kk = 0u; kk < pc.K; kk++) {
-                const int diff = tpad - int(kk) * dil;
-                if (diff < 0) continue;
-                if (uint(diff) % pc.stride != 0u) continue;
-                const uint lo = uint(diff / int(pc.stride));
-                if (lo < pc.L_out) {
-                    const uint go0 = (bb * pc.C_out + o0) * pc.L_out + lo;
-                    const uint go1 = (bb * pc.C_out + o1) * pc.L_out + lo;
+            // J27: dil=1 时有效 kk 恰为 kk≡tpad(mod stride)，步长 stride；
+            // lo 随之每次减 1。省掉每 kk 的整数取模/除法（GPU 极贵），
+            // 且 kk 序列与顺序不变 → 数值逐位。dil>1 保留原路径。
+            if (pc.dilation == 1u && tpad >= 0) {
+                uint kk = uint(tpad) % pc.stride;
+                int lo = int(uint(tpad) / pc.stride);
+                for (; kk < pc.K; kk += pc.stride, lo--) {
+                    if (lo < 0) break;
+                    if (uint(lo) >= pc.L_out) continue;
+                    const uint go0 = (bb * pc.C_out + o0) * pc.L_out + uint(lo);
+                    const uint go1 = (bb * pc.C_out + o1) * pc.L_out + uint(lo);
                     const uint wb0 = (o0 * pc.C_in_g + ci_g) * pc.K + kk;
                     const uint wb1 = (o1 * pc.C_in_g + ci_g) * pc.K + kk;
                     acc0 += go[go0] * w[wb0];
                     acc1 += go[go1] * w[wb1];
                 }
+            } else {
+                for (uint kk = 0u; kk < pc.K; kk++) {
+                    const int diff = tpad - int(kk) * dil;
+                    if (diff < 0) continue;
+                    if (uint(diff) % pc.stride != 0u) continue;
+                    const uint lo = uint(diff / int(pc.stride));
+                    if (lo < pc.L_out) {
+                        const uint go0 = (bb * pc.C_out + o0) * pc.L_out + lo;
+                        const uint go1 = (bb * pc.C_out + o1) * pc.L_out + lo;
+                        const uint wb0 = (o0 * pc.C_in_g + ci_g) * pc.K + kk;
+                        const uint wb1 = (o1 * pc.C_in_g + ci_g) * pc.K + kk;
+                        acc0 += go[go0] * w[wb0];
+                        acc1 += go[go1] * w[wb1];
+                    }
+                }
             }
         }
         for (; og < O_g; og++) {
             const uint o = g * O_g + og;
-            for (uint kk = 0u; kk < pc.K; kk++) {
-                const int diff = tpad - int(kk) * dil;
-                if (diff < 0) continue;
-                if (uint(diff) % pc.stride != 0u) continue;
-                const uint lo = uint(diff / int(pc.stride));
-                if (lo < pc.L_out) {
-                    acc0 += go[(bb * pc.C_out + o) * pc.L_out + lo] *
+            if (pc.dilation == 1u && tpad >= 0) {
+                uint kk = uint(tpad) % pc.stride;
+                int lo = int(uint(tpad) / pc.stride);
+                for (; kk < pc.K; kk += pc.stride, lo--) {
+                    if (lo < 0) break;
+                    if (uint(lo) >= pc.L_out) continue;
+                    acc0 += go[(bb * pc.C_out + o) * pc.L_out + uint(lo)] *
                             w[(o * pc.C_in_g + ci_g) * pc.K + kk];
+                }
+            } else {
+                for (uint kk = 0u; kk < pc.K; kk++) {
+                    const int diff = tpad - int(kk) * dil;
+                    if (diff < 0) continue;
+                    if (uint(diff) % pc.stride != 0u) continue;
+                    const uint lo = uint(diff / int(pc.stride));
+                    if (lo < pc.L_out) {
+                        acc0 += go[(bb * pc.C_out + o) * pc.L_out + lo] *
+                                w[(o * pc.C_in_g + ci_g) * pc.K + kk];
+                    }
                 }
             }
         }

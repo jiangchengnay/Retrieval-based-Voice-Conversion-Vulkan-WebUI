@@ -42,10 +42,6 @@ from runtime.models.vits_train import (
 )
 from runtime.train.mel_processing import mel_spectrogram_torch
 
-# KL 溯源插桩开关（env RVC_TRAIN_KLTRACE，默认关 ⇒ 零开销零回归）。
-# 用于判别 KL 长程上升机制：logs_p 先验方差收缩 vs (z_p-m_p)² 估计器噪声。
-_KLTRACE = os.environ.get("RVC_TRAIN_KLTRACE", "") == "1"
-
 # T4 自适应模式切换（自适应策略实现，子代理1）：启动时检测显存自动选模式。
 # RVC_ADAPTIVE=0 完全关闭（行为与现状一致）；>4G 零注入走正常模式；
 # ≤4G 注入 batch=1 + 池关（判别器单缓冲为待办）。详见 runtime/train/adaptive.py。
@@ -55,6 +51,10 @@ try:  # 以包方式导入
     from ..dsp.audio_io import load_audio  # noqa: PLC0415
 except ImportError:  # 以脚本运行
     from runtime.dsp.audio_io import load_audio  # noqa: PLC0415
+
+# P8（2026-11-09）：J18 只下载「会被 grad_of 消费」的参数梯度，其余中间节点
+# 的梯度留 GPU 按需取——省掉白传。默认 1；=0 回到旧行为（对照用）。
+_J18_PARAMS_ONLY = os.environ.get("RVC_TRAIN_J18_PARAMS_ONLY", "1") != "0"
 
 __all__ = ["AdamW", "SamplingConfig", "train_step", "train_main",
            "load_samples", "build_pretrained"]
@@ -95,6 +95,8 @@ class AdamW:
         # （每个参数独立运算，线程间无共享写 → 数值与单线程 bit-exact）。
         self._nt = int(os.environ.get("RVC_TRAIN_ADAM_THREADS", "0") or 0)
         self._pool = None
+        # K-347: fused AdamW GPU-resident buffers (lazy init on first step).
+        self._fused_bufs = None
 
     def zero_grad(self):
         pass  # 梯度以 dict 传入，无状态累积
@@ -102,6 +104,16 @@ class AdamW:
     def _sync_gpu(self):
         """T4-3：图化外部 p 槽时，把 GPU 最新 p 同步回 numpy params
         （save/续训前调用；m/v 由 step 每步下载，已最新）。"""
+        if self._fused_bufs is not None:
+            ctx, offs, tot, pb, mb, vb, gb = self._fused_bufs
+            pa = ctx.download(pb.id, (tot,))
+            ma = ctx.download(mb.id, (tot,))
+            va = ctx.download(vb.id, (tot,))
+            for n, a, b in offs:
+                self.params[n].reshape(-1)[:] = pa[a:b]
+                self.m[n].reshape(-1)[:] = ma[a:b]
+                self.v[n].reshape(-1)[:] = va[a:b]
+            return
         if self._ag is None:
             return
         gr = self._ag.gr
@@ -113,25 +125,15 @@ class AdamW:
 
     def step(self, grads_dict):
         """grads_dict: {name: ndarray}（与 params 同形状）。"""
+        # 诊断 F3：跳过 AdamW 更新（保留图执行与 dispatch；默认关闭零回归）。
+        from runtime import diag_flags as _df  # noqa: PLC0415
+        if _df.enabled('F3'):
+            _df.bump('F3')
+            return
+        if os.environ.get('RVC_ADAM_FUSED', '0') == '1':
+            self._step_fused(grads_dict)
+            return
         self.t += 1
-        # 梯度裁剪 + 范数日志（防训练发散；env 门控，默认关零回归）。
-        # 背景：纯基线训练在 60~100 步出现 d/g 爆炸（d=1245/g=624）后
-        # dec 输出窄带化（"蚊子叫"）。全局范数裁剪可兜住尖峰。
-        _clip = float(os.environ.get("RVC_TRAIN_GRAD_CLIP", "0") or 0.0)
-        _glog = os.environ.get("RVC_TRAIN_GRAD_LOG", "0") == "1"
-        if (_clip > 0.0 or _glog) and grads_dict:
-            _sq = 0.0
-            for _g in grads_dict.values():
-                if _g is not None:
-                    _sq += float(np.sum(np.asarray(_g, dtype=np.float64) ** 2))
-            _norm = float(np.sqrt(_sq))
-            if _glog:
-                print("[gradnorm] t=%d |g|=%.4f" % (self.t, _norm), flush=True)
-            if _clip > 0.0 and _norm > _clip:
-                _sc = _clip / (_norm + 1e-9)
-                grads_dict = {_k: (np.asarray(_g, dtype=np.float32) * _sc
-                                   if _g is not None else None)
-                              for _k, _g in grads_dict.items()}
         if self._ag is None and os.environ.get("RVC_TRAIN_GRAPH_OPT") == "1":
             # 懒构建：只用有梯度的键（numpy 语义对齐——无梯度参数跳过）
             try:
@@ -187,8 +189,66 @@ class AdamW:
         else:
             self._adam_update(names, grads_dict, b1, b2, mhat_denom, vhat_denom)
 
+    def _step_fused(self, grads_dict):
+        """K-347: bit-exact fused AdamW on GPU. p/m/v stay resident;
+        per step only g is uploaded, one kernel commit, p downloaded back."""
+        import struct
+        from runtime import _vulkan as _V
+        import runtime.vulkan_ops as _VO
+        self.t += 1
+        b1, b2 = self.b1, self.b2
+        mhd = 1.0 - b1 ** self.t
+        vhd = 1.0 - b2 ** self.t
+        wdf = (1.0 - self.lr * self.wd) if self.wd else 1.0
+        names = [n for n in self.params if grads_dict.get(n) is not None]
+        if not names:
+            return
+        if self._fused_bufs is None:
+            ctx = _VO.get_context()
+            tot = sum(self.params[n].size for n in names)
+            offs = []; o = 0
+            for n in names:
+                sz = self.params[n].size
+                offs.append((n, o, o + sz)); o += sz
+            P = np.empty(tot, np.float32)
+            M = np.empty(tot, np.float32)
+            Vv = np.empty(tot, np.float32)
+            for n, a, b in offs:
+                P[a:b] = self.params[n].reshape(-1)
+                M[a:b] = self.m[n].reshape(-1)
+                Vv[a:b] = self.v[n].reshape(-1)
+            self._fused_bufs = (ctx, offs, tot,
+                ctx.persistent_upload(P), ctx.persistent_upload(M),
+                ctx.persistent_upload(Vv), ctx.persistent_upload(np.zeros(tot, np.float32)))
+        ctx, offs, tot, pb, mb, vb, gb = self._fused_bufs
+        h = ctx._handle
+        G = np.zeros(tot, np.float32)
+        for n, a, b in offs:
+            G[a:b] = np.asarray(grads_dict[n], np.float32).reshape(-1)
+        def _bits(f):
+            return struct.unpack('I', struct.pack('f', float(f)))[0]
+        _V.dll.rvc_mem_upload_to(h, G.ctypes.data_as(_V.F32_PTR), tot, gb.id)
+        args = [h, pb.id, mb.id, vb.id, gb.id, tot,
+                _bits(b1), _bits(b2), _bits(self.eps), _bits(self.lr),
+                _bits(mhd), _bits(vhd), _bits(wdf), _bits(1-b1), _bits(1-b2)]
+        _V.dll.rvc_batch_begin(h)
+        rc = _V.dll.rvc_batch_add_adamw_fused(*args)
+        if rc != 0:
+            raise RuntimeError('rvc_batch_add_adamw_fused rc=%d' % rc)
+        _V.dll.rvc_batch_commit(h)
+        pa = ctx.download(pb.id, (tot,))
+        for n, a, b in offs:
+            self.params[n].reshape(-1)[:] = pa[a:b]
+
     def _adam_update(self, names, grads_dict, b1, b2, mhat_denom, vhat_denom):
-        """AdamW 单步参数子集更新（线程内调用；每参数独立）。"""
+        """AdamW 单步参数子集更新（线程内调用；每参数独立）。
+
+        2026-10-13 优化：原式每参数产生 ~9 个 numpy 临时数组（(1-b1)*g、
+        m/mdn、sqrt+eps、lr*mhat、…），大权重（如 192×192×5）下分配+释放
+        是带宽之外的主要开销。改用 out= 复用 2 个临时缓冲 t1/t2，
+        全程 bit-exact（_diag/_adamopt_test.py 三档 size maxdiff=0，
+        运算顺序逐条对齐：((1-b2)*g)*g、m/mdn、sqrt、+eps、*lr、/（sqrt+eps)）。
+        """
         for name in names:
             p = self.params[name]
             g = grads_dict.get(name)
@@ -201,13 +261,22 @@ class AdamW:
                 p *= 1.0 - self.lr * self.wd
             m = self.m[name]
             v = self.v[name]
+            t1 = np.empty_like(g)
+            t2 = np.empty_like(g)
             m *= b1
-            m += (1.0 - b1) * g
+            np.multiply(g, 1.0 - b1, out=t1)
+            m += t1
             v *= b2
-            v += (1.0 - b2) * g * g
-            mhat = m / mhat_denom
-            vhat = v / vhat_denom
-            p -= self.lr * mhat / (np.sqrt(vhat) + self.eps)
+            np.multiply(g, 1.0 - b2, out=t1)
+            np.multiply(t1, g, out=t1)
+            v += t1
+            np.divide(m, mhat_denom, out=t1)
+            np.divide(v, vhat_denom, out=t2)
+            np.sqrt(t2, out=t2)
+            t2 += self.eps
+            t1 *= self.lr
+            t1 /= t2
+            p -= t1
 
     def lr_now(self):
         return self.lr
@@ -347,13 +416,8 @@ def load_samples(exp_dir, version="v2"):
                            f0nsf=f0n_files[cand], wav=wav_path, base=cand)
                 break
         if rec is None:
-            # 不完整样本（缺 feature/f0/f0nsf 之一）跳过，避免后续 np.load(None) 崩溃。
-            # 典型来源：某切片 f0 提取失败（VkFailed）或未提取。
-            if base in feat_files and base in f0_files and base in f0n_files:
-                rec = dict(feature=feat_files[base], f0=f0_files[base],
-                           f0nsf=f0n_files[base], wav=wav_path, base=base)
-            else:
-                continue
+            rec = dict(feature=feat_files.get(base), f0=f0_files.get(base),
+                       f0nsf=f0n_files.get(base), wav=wav_path, base=base)
         samples.append(rec)
     if not samples:
         raise FileNotFoundError(f"未找到可用的训练样本：{exp_dir}")
@@ -391,8 +455,7 @@ class _FullSample:
         短样本（帧数 < segment_frames+1）返回 None，由训练循环跳过并计数
         （R-TRAIN-006：原 raise 中断改为跳过告警，不打断训练）。
         """
-        feat = np.asarray(self.feature, dtype=np.float32)
-        phone = np.repeat(feat, 2, axis=0)
+        phone = np.repeat(np.asarray(self.feature, dtype=np.float32), 2, axis=0)
         pitch = np.asarray(self.f0).astype(np.int64)
         pitchf = np.asarray(self.f0nsf, dtype=np.float32)
         n_num = min(phone.shape[0], cfg.max_frames)
@@ -499,29 +562,49 @@ def _disc_loss(tape, mpd, x_real, x_fake, detach_fake=False):
     tape.mark_const(x_real)
     s_r, fmap_r = mpd.forward(tape, x_real)
     s_g, fmap_g = mpd.forward(tape, x_fake)
+    # K-361：批量下载判别器 score，避免逐次 np.asarray 触发 commit+wait
+    from runtime import vulkan_ops as _vo  # noqa: PLC0415
+    _all_scores = list(s_r) + list(s_g)
+    _bt_items, _bt_ids = [], []
+    _s_cache = {}
+    for _t in _all_scores:
+        _tid = id(_t)
+        if _tid in _s_cache:
+            continue
+        if isinstance(_t, _vo.BatchTensor):
+            _bt_ids.append(_tid)
+            _bt_items.append((int(_t._buf), _t.shape))
+            _s_cache[_tid] = None
+        else:
+            _s_cache[_tid] = np.asarray(_t)
+    if _bt_items:
+        try:
+            _arrs = _vo.get_context()._batch_download(_bt_items)
+            for _k, _a in zip(_bt_ids, _arrs):
+                _s_cache[_k] = _a
+        except Exception:  # noqa: BLE001
+            for _k, _it in zip(_bt_ids, _bt_items):
+                _s_cache[_k] = _vo.get_context().download(_it[0], _it[1])
     seeds = {}
     loss = 0.0
     # r_loss = mean((1-dr)^2)；g_loss = mean(dg^2)
     for dr0 in s_r:
-        dr = np.asarray(dr0)
+        dr = _s_cache.get(id(dr0))
+        if dr is None:
+            dr = np.asarray(dr0)
         n = dr.size
         loss += float(np.mean((1.0 - dr) ** 2))
         seeds[id(dr0)] = -2.0 * (1.0 - dr) / n
     for dg0 in s_g:
-        dg = np.asarray(dg0)
+        dg = _s_cache.get(id(dg0))
+        if dg is None:
+            dg = np.asarray(dg0)
         n = dg.size
         loss += float(np.mean(dg ** 2))
         # R-TRAIN-001（P-TRAIN-001）：fake 分支梯度种子无条件注入。
         # D 步 detach_fake=True 时 x_fake 已被 tape.mark_const，反向只流向
         # D 参数、不污染生成器；判别器从 real/fake 两分支同时获得对抗信号。
         seeds[id(dg0)] = 2.0 * dg / n
-    if os.environ.get("RVC_DISC_DIAG", "0") == "1":
-        try:
-            _sr = ["%.2f" % float(np.abs(np.asarray(x)).mean()) for x in s_r]
-            _sg = ["%.2f" % float(np.abs(np.asarray(x)).mean()) for x in s_g]
-            print("[discdiag] s_r|abs|=%s s_g|abs|=%s" % (_sr, _sg), flush=True)
-        except Exception:
-            pass
     return loss, s_r, s_g, fmap_r, fmap_g, seeds
 
 
@@ -586,27 +669,6 @@ def _gen_disc_loss(tape, s_g, fmap_r, fmap_g):
 
 def _kl_tape(tape, z_p, m_p, logs_p, logs_q, z_mask):
     """以 tape 算子计算 kl_loss（种子 seed=1.0 注入）。"""
-    # KL 溯源插桩（env RVC_TRAIN_KLTRACE=1；默认关，零行为改动）。
-    # 记录 logs_p/logs_q/m_p/z_p 的逐标量统计，用于判别 KL 长程上升的
-    # 机制：若 logs_p 单调变负（先验方差收缩）⇒ exp(-2logs_p) 正反馈；
-    # 若 logs_p 稳定而 (z_p-m_p)² 放大 ⇒ 估计器噪声累积。
-    # 仅读取已算好的数组并用 float() 求标量，不参与反传、不改变计算图。
-    if _KLTRACE:
-        try:
-            _lp = np.asarray(logs_p, dtype=np.float64)
-            _lq = np.asarray(logs_q, dtype=np.float64)
-            _mp = np.asarray(m_p, dtype=np.float64)
-            _zp = np.asarray(z_p, dtype=np.float64)
-            print("[KLTRACE] logs_p_mean=%.6f logs_p_min=%.6f logs_p_max=%.6f "
-                  "logs_q_mean=%.6f m_p_absmean=%.6f z_p_absmean=%.6f "
-                  "d2_mean=%.6f exp_term_mean=%.6f"
-                  % (float(_lp.mean()), float(_lp.min()), float(_lp.max()),
-                     float(_lq.mean()), float(np.abs(_mp).mean()),
-                     float(np.abs(_zp).mean()),
-                     float((( _zp - _mp) ** 2).mean()),
-                     float((((_zp - _mp) ** 2) * np.exp(-2.0 * _lp)).mean())))
-        except Exception as _e:  # 插桩绝不影响训练
-            print("[KLTRACE] error: %r" % (_e,))
     # kl = logs_p - logs_q - 0.5 + 0.5*(z_p-m_p)²*exp(-2*logs_p)
     t = tape.sub(logs_p, logs_q)
     t = tape.add_const(t, -0.5)
@@ -644,8 +706,11 @@ def _cat_batch(items, cfg: SamplingConfig):
     # 锁定生效后 minF ≡ T0 恒定 ⇒ 该 bug 从「偶发」变「每步必现」，
     # 与 BLOCK-4 强联动，必须同批修改。
     # BUG-015 修正（2026-10-12）：aligned 返回的 phone/pitch/pitchf/spec 帧长
-    # **都等于 n_min**，即 phone 长度 == spec 长度，**并非 2×spec**。故
-    # phone/pitch/pitchf 与 spec 统一切 [:minF]。
+    # **都等于 n_min**（见 aligned L394-397：phone[:n_min]、spec[:,:,:n_min]），
+    # 即 phone 长度 == spec 长度，**并非 2×spec**。故 _cat_batch 里 phone/pitch/
+    # pitchf 与 spec 统一切 [:minF]（minF = min(spec 帧长)）。
+    # 上轮误加 2×（基于"enc_p P=2T"的错误推断）：对 n_min>2*minF 样本返 2*minF、
+    # 对 n_min<=2*minF 样本返 n_min → 长度不等 → np.stack 崩（lock_frames=0 时）。
     out["phone"] = np.stack([it["phone"][0][:minF] for it in items])
     out["pitch"] = np.stack([it["pitch"][0][:minF] for it in items])
     out["pitchf"] = np.stack([it["pitchf"][0][:minF] for it in items])
@@ -733,31 +798,12 @@ def train_step(net_g, net_d, opt_g, opt_d, batch, cfg: SamplingConfig,
         spec_mel[i, :, ids0[i]: ids0[i] + seg_f] for i in range(B)
     ])                                           # [B, 1, seg_f]
     tape.mark_const(y_mel)
-    # 静音片段守卫（RVC_TRAIN_SKIP_SILENT=1）：随机切片落到静音区时，
-    # log-mel 目标在静音上极小（clamp 到 2e-6），mel L1 梯度被放大成巨值
-    # → 损伤 G 权重（实测 y_r|max|=0 时 mel=380~438，训练在 60~100 步崩坏）。
-    # 检测目标片段峰值，过静音则跳过本步全部反向/更新（只前进计数器）。
-    # 默认开启（RVC_TRAIN_SKIP_SILENT=0 可关）。这是训练稳定的关键修复：
-    # 2026-10-08 定位到随机切片落到静音区时 log-mel 目标极小 → mel L1 梯度
-    # 被放大成巨值（实测 mel=324~438）→ 损伤 G 权重 → 60~100 步内输出退化
-    # 成窄带"蚊子叫"。跳过静音步可让训练稳定收敛（self_40 sim=0.917）。
-    if os.environ.get("RVC_TRAIN_SKIP_SILENT", "1") != "0":
-        _peak = float(np.abs(np.asarray(wave_r, dtype=np.float64)).max())
-        _melmean = float(np.asarray(y_mel, dtype=np.float64).mean())
-        if _peak < 1e-3 or _melmean < -11.0:
-            try:
-                tape.release_brs()
-            except Exception:
-                pass
-            return {"loss_disc": 0.0, "loss_gen": 0.0, "loss_fm": 0.0,
-                    "loss_mel": 0.0, "loss_kl": 0.0, "loss_total": 0.0,
-                    "lr": opt_g.lr_now(), "_skipped": True}
 
     # ---- D 步（独立 tape，y_hat detach）----
     if _sp:
         _mark("prep")
     loss_disc = 0.0
-    if train_d and os.environ.get("RVC_TRAIN_NO_D", "0") != "1":
+    if train_d:
         # M4 埋点 A'（a26ah §2）：阶段标定——D 步（判别器）边界。
         # 调用侧不打标则 _commit_chain_br 无法区分 D/G 的 18+18 次 commit。
         if os.environ.get("RVC_TRAIN_M4_PROBE", "0") == "1":
@@ -766,12 +812,17 @@ def train_step(net_g, net_d, opt_g, opt_d, batch, cfg: SamplingConfig,
         tape_d = AutogradTape()
         loss_disc, *_ , seeds_d = _disc_loss(
             tape_d, net_d, wave_r, np.asarray(y_hat), detach_fake=True)
-        tape_d.backward(seeds=seeds_d)
-        grads_d = {}
-        for name, arr in net_d.parameters().items():
-            g = tape_d.grad_of(arr)
-            if g is not None:
-                grads_d[name] = g
+        tape_d.backward(
+            seeds=seeds_d,
+            keep_ids=({id(a) for a in net_d.parameters().values()}
+                      if _J18_PARAMS_ONLY else None))
+        # K-360：批量下载 D 梯度
+        grads_d = tape_d.grad_of_many(list(net_d.parameters().items())) if hasattr(tape_d, 'grad_of_many') else {}
+        if not grads_d:
+            for name, arr in net_d.parameters().items():
+                g = tape_d.grad_of(arr)
+                if g is not None:
+                    grads_d[name] = g
         tape_d.release_brs()  # J15：判别器 BR_FWD 链已全部下载，释放
         opt_d.step(grads_d)
         # J11：判别器权重常驻 GPU 刷新（G 步可导判别器读新值）。
@@ -789,16 +840,11 @@ def train_step(net_g, net_d, opt_g, opt_d, batch, cfg: SamplingConfig,
     if os.environ.get("RVC_TRAIN_M4_PROBE", "0") == "1":
         from runtime import m4_probe as _m4p  # noqa: PLC0415
         _m4p.set_phase("G")
-    _nod = os.environ.get("RVC_TRAIN_NO_D", "0") == "1"
-    if _nod:
-        loss_disc_g, loss_gen, loss_fm = 0.0, 0.0, 0.0
-        seeds_g = {}
-    else:
-        loss_disc_g, s_r, s_g, fmap_r, fmap_g, seeds_gen = _disc_loss(
-            tape, net_d, wave_r, y_hat, detach_fake=False)
-        loss_gen, loss_fm, seeds_fm = _gen_disc_loss(tape, s_g, fmap_r, fmap_g)
-        seeds_g = dict(seeds_gen)
-        seeds_g.update(seeds_fm)
+    loss_disc_g, s_r, s_g, fmap_r, fmap_g, seeds_gen = _disc_loss(
+        tape, net_d, wave_r, y_hat, detach_fake=False)
+    loss_gen, loss_fm, seeds_fm = _gen_disc_loss(tape, s_g, fmap_r, fmap_g)
+    seeds_g = dict(seeds_gen)
+    seeds_g.update(seeds_fm)
     if _sp:
         _mark("g_disc")
 
@@ -816,17 +862,6 @@ def train_step(net_g, net_d, opt_g, opt_d, batch, cfg: SamplingConfig,
         cfg.fmin, cfg.fmax, center=False), dtype=np.float64)
     diff = (y_hat_mel - np.asarray(y_mel, dtype=np.float64)) * cfg.c_mel
     loss_mel = float(np.mean(np.abs(diff)))
-    if loss_mel > 100.0 and os.environ.get("RVC_MEL_DIAG", "0") == "1":
-        try:
-            _yh = np.asarray(y2, dtype=np.float64)
-            _yr = np.asarray(wave_r, dtype=np.float64)
-            print("[meldiag] step_mel=%.1f y_hat|max|=%.4f y_r|max|=%.4f "
-                  "y_hat_absmean=%.4f y_r_absmean=%.4f seg_f=%d B=%d"
-                  % (loss_mel, float(np.abs(_yh).max()), float(np.abs(_yr).max()),
-                     float(np.abs(_yh).mean()), float(np.abs(_yr).mean()),
-                     int(seg_f), int(B)), flush=True)
-        except Exception:
-            pass
     from runtime import nn_backward as _nb
 
     # mel 损失 = mean(|Δ|) * c_mel -> dL/d(mel) = c_mel * sign(Δ) / N
@@ -840,21 +875,20 @@ def train_step(net_g, net_d, opt_g, opt_d, batch, cfg: SamplingConfig,
     seeds_all = dict(seeds_g)
     seeds_all[id(kl_node)] = float(cfg.c_kl)
     seeds_all[id(y2)] = g_mel
-
-    tape.backward(seeds=seeds_all)
+    tape.backward(
+        seeds=seeds_all,
+        keep_ids=({id(a) for a in net_g.parameters().values()}
+                  if _J18_PARAMS_ONLY else None))
     if _sp:
         _mark("g_bwd")
 
-    grads_g = {}
-    for name, arr in net_g.parameters().items():
-        g = tape.grad_of(arr)
-        if g is not None:
-            grads_g[name] = g
-    if os.environ.get("RVC_EMB_DEBUG", "0") == "1":
-        _e = grads_g.get("emb_g.weight")
-        print("[embdbg] emb_g grad=%s  grads_keys=%d" % (
-            "None" if _e is None else "norm=%.4e" % float(np.linalg.norm(_e)),
-            len(grads_g)), flush=True)
+    # K-360：批量下载 G 梯度
+    grads_g = tape.grad_of_many(list(net_g.parameters().items())) if hasattr(tape, 'grad_of_many') else {}
+    if not grads_g:
+        for name, arr in net_g.parameters().items():
+            g = tape.grad_of(arr)
+            if g is not None:
+                grads_g[name] = g
     opt_g.step(grads_g)
     # J11：生成器权重常驻 GPU 刷新（下一 fwd 用新值）。
     # T4-3：图化且 p_slots 全覆盖时 p 已直接更新 wpers 槽，跳过重传；
@@ -896,7 +930,7 @@ def train_step(net_g, net_d, opt_g, opt_d, batch, cfg: SamplingConfig,
             pass
     return dict(loss_disc=float(loss_disc), loss_gen=float(loss_gen),
                 loss_fm=float(loss_fm), loss_mel=float(s_mel * cfg.c_mel),
-                loss_kl=float(np.asarray(kl_node)) * float(cfg.c_kl),
+                loss_kl=float(np.asarray(kl_node) * cfg.c_kl),
                 loss_total=float(
                     loss_gen + loss_fm + s_mel * cfg.c_mel
                     + float(np.asarray(kl_node)) * cfg.c_kl),
@@ -976,6 +1010,39 @@ def train_main(exp_dir, epochs=None, steps=80, g_ckpt=None, d_ckpt=None,
     # T4 自适应模式切换：必须在 batch_size env 读取（下方 L~712）之前调用，
     # 4G 模式注入的 RVC_TRAIN_BATCH_SIZE=1 才能生效。返回决策 dict。
     apply_adaptive_mode(verbose=True)
+    # BLAS 线程数：OpenBLAS 默认按核数开（本机 8），但反向里的小 GEMM
+    # （如 [96,368]x[368,735]）多线程反而慢——实测单次 CPU 0.001s → 2~5s
+    # （线程同步/自旋）。整步 3~4 轮（B=3）实测：8 线程 CPU 中位 62.5~66.2s，
+    # 1 线程 7.2~9.3s（-90%）；4 线程 10.9s；墙钟差异在噪声内（墙钟挂在 GPU
+    # fence 上，不受 BLAS 影响）。默认 1 线程，RVC_BLAS_THREADS 可改；
+    # OPENBLAS_NUM_THREADS 显式给出时不干预；threadpoolctl 缺失时零回归。
+    if os.environ.get("RVC_BLAS_THREADS") or not os.environ.get(
+            "OPENBLAS_NUM_THREADS"):
+        try:
+            from threadpoolctl import threadpool_limits as _tpl  # noqa: PLC0415
+            _BLAS_LIMIT = _tpl(
+                int(os.environ.get("RVC_BLAS_THREADS", "1")), user_api="blas")
+            _BLAS_LIMIT.__enter__()   # 必须持有到进程结束：limit() 立即恢复
+        except Exception:  # noqa: BLE001
+            pass
+    # K-349: RVC_FAST_TRAIN=1 固化已验证的逐位一致组合：
+    #   rfft 批量(K-284) + 图化三门(K-310) + fused AdamW(K-348)。
+    # 该组合在 RVC_ADAPTIVE=0（low4g 口径）下实测 bit-exact 10 步 + wall -0.98s SIGNAL。
+    # 尊重用户显式设置的同名 env（不覆盖）。
+    if os.environ.get('RVC_FAST_TRAIN', '0') == '1':
+        for _fk, _fv in {
+            'RVC_ADAPTIVE': '0',
+            'RVC_TRAIN_BATCH_SIZE': '1',
+            'RVC_TRAIN_GRAPH': '0',
+            'RVC_TRAIN_GRAPH_BWD': '1',
+            'RVC_TRAIN_GRAPH_DEC': '1',
+            'RVC_TRAIN_GRAPH_DEC_BWD': '1',
+            'RVC_SPEC_BATCH': '1',
+            'RVC_ADAM_FUSED': '1',
+        }.items():
+            os.environ.setdefault(_fk, _fv)
+        print('[train_main] RVC_FAST_TRAIN=1: bit-exact combo '
+              '(rfft batch + graph3 + fused AdamW)')
     if batch_size is None:
         # F1/J27：batch>1 摊薄每步固定开销（Python 簿记/传输/同步 ~1.5s）。
         # batch=3 实测 wall 7.0s/步 → 等效 2.33s/样本（batch1 的 3.5s/样本，
@@ -995,12 +1062,35 @@ def train_main(exp_dir, epochs=None, steps=80, g_ckpt=None, d_ckpt=None,
         out_dir = os.path.join(exp_dir, "model")
     os.makedirs(out_dir, exist_ok=True)
 
+    # === Speaker Space Augmentation（可选，env 控制，默认关）===
+    # RVC_SPK_AUG_PATH=spk_dirs.npy 时启用；未设置或文件不存在则零回归。
+    # 其余参数通过 RVC_SPK_AUG_* env 覆盖，详见 runtime/train/speaker_aug.py。
+    spk_aug = None
+    _spk_aug_path = os.environ.get("RVC_SPK_AUG_PATH", "").strip()
+    if _spk_aug_path:
+        if not os.path.isfile(_spk_aug_path):
+            print(f"[train_main] RVC_SPK_AUG_PATH 指向的文件不存在: {_spk_aug_path}，跳过")
+        else:
+            from runtime.train.speaker_aug import SpeakerAug  # noqa: PLC0415
+            class _AugCfg:
+                enable = True
+                p = float(os.environ.get("RVC_SPK_AUG_P", "0.5"))
+                lam_min = float(os.environ.get("RVC_SPK_AUG_LAM_MIN", "0.0"))
+                lam_max = float(os.environ.get("RVC_SPK_AUG_LAM_MAX", "1.0"))
+                lam_schedule = os.environ.get("RVC_SPK_AUG_SCHEDULE", "linear")
+                lam_warmup_steps = int(os.environ.get("RVC_SPK_AUG_WARMUP", "2000"))
+                lam_total_steps = int(os.environ.get("RVC_SPK_AUG_TOTAL", "10000"))
+                noise = float(os.environ.get("RVC_SPK_AUG_NOISE", "0.0"))
+                keep_clean_ratio = float(os.environ.get("RVC_SPK_AUG_KEEP_CLEAN", "0.3"))
+            spk_aug = SpeakerAug.from_config(_AugCfg(), _spk_aug_path, rng=rng)
+            print(f"[train_main] SpeakerAug 已启用: {_spk_aug_path} "
+                  f"(K={spk_aug.spk_dirs.shape[0]}, p={spk_aug.p}, "
+                  f"lam={spk_aug.lam_min}->{spk_aug.lam_max}, "
+                  f"warmup={spk_aug.lam_warmup_steps}, keep_clean={spk_aug.keep_clean_ratio})")
+
     net_g, net_d = build_pretrained(g_ckpt, d_ckpt, cfg)
-    opt_g = AdamW(net_g.parameters(),
-                  lr=float(os.environ.get("RVC_TRAIN_LR_G", "1e-4") or "1e-4"))
-    opt_d = AdamW(net_d.parameters(),
-                  lr=float(os.environ.get("RVC_TRAIN_LR_D", "1e-4") or "1e-4"))
-    print("[train_main] lr_g=%.2e lr_d=%.2e" % (opt_g.lr, opt_d.lr))
+    opt_g = AdamW(net_g.parameters())
+    opt_d = AdamW(net_d.parameters())
 
     # ---- D 阶段：续训恢复 ------------------------------------------------
     start_step = 1
@@ -1076,8 +1166,7 @@ def train_main(exp_dir, epochs=None, steps=80, g_ckpt=None, d_ckpt=None,
             # F1（batch>1）：每步采样 batch_size 个样本，统一对齐后合并
             items = []
             for _ in range(max(1, int(batch_size))):
-                _i = int(rng.randint(0, len(full)))
-                fs = full[_i]
+                fs = full[int(rng.randint(0, len(full)))]
                 b = fs.aligned(cfg, rng=rng)
                 if b is not None:
                     items.append(b)
@@ -1086,11 +1175,15 @@ def train_main(exp_dir, epochs=None, steps=80, g_ckpt=None, d_ckpt=None,
             if not items:
                 continue
             batch = _cat_batch(items, cfg)
+            # === SpeakerAug：训练时给 phone 加说话人方向扰动 ===
+            # spk_aug 为 None 或 enable=False 时零回归（phone 原样）。
+            if spk_aug is not None and spk_aug.enable:
+                batch["phone"], _aug_mask = spk_aug(batch["phone"], step, rng=rng)
+                if step % log_interval == 0 or step == 1:
+                    print(f"[SpeakerAug] step={step} lambda={spk_aug._current_lam:.4f} "
+                          f"aug_ratio={float(_aug_mask.mean()):.2f}")
             losses = train_step(net_g, net_d, opt_g, opt_d, batch, cfg,
                                 train_d=train_d, rng=rng)
-            if losses.pop("_skipped", False):
-                print(f"[train_main] step {step} 跳过（静音片段，不更新）")
-                continue
             history.append(losses)
             # T4 自适应：每 log_interval 步查一次显存预算（RVC_ADAPTIVE_MONITOR=1
             # 才启用，默认关零开销；见 adaptive.monitor_step）

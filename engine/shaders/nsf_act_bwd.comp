@@ -1,0 +1,20 @@
+// op63: fused NSF activation-pair backward (tanh*sig), NO in-place write.
+// 4 bindings: go(readonly), tanh_out(readonly), sig_out(readonly), out(2N).
+// out[0..N)=g_slt=(go*sig)*(1-tanh^2); out[N..2N)=g_sls=(go*tanh)*sig*(1-sig).
+// f64 intermediates match numpy mul_backward + tanh_backward + sigmoid_backward.
+#version 450
+layout(local_size_x=256) in;
+layout(set=0,binding=0) readonly buffer BGO { float go[]; };
+layout(set=0,binding=1) readonly buffer BT { float tv[]; };
+layout(set=0,binding=2) readonly buffer BS { float sv[]; };
+layout(set=0,binding=3) buffer BOUT { float out_data[]; };
+layout(push_constant) uniform PC { uint n; } pc;
+void main() {
+  uint i = gl_GlobalInvocationID.x;
+  if (i >= pc.n) return;
+  double g = double(go[i]);
+  double t = double(tv[i]);
+  double s = double(sv[i]);
+  out_data[i] = float((g*s)*(1.0-t*t));
+  out_data[pc.n + i] = float((g*t)*s*(1.0-s));
+}

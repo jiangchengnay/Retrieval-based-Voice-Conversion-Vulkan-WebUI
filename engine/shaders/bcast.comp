@@ -1,0 +1,60 @@
+// Broadcast elementwise (add/mul): out[a_i] = a[a_i] OP b[bcast_i].
+// Contract: a is the FULL tensor (out shape = a shape); b broadcasts to it
+// (each b dim is 1 or equals a dim, right-aligned). Strides computed in-shader.
+// Pure elementwise — bit-exact. One thread per output element (= a element).
+//
+// glslc -D RVC_OP=1 add / 2 mul.
+// Push: ndim, a_shape[4], b_shape[4], total (10 u32).
+#version 450
+
+#ifndef RVC_OP
+#error "RVC_OP must be defined (1=add, 2=mul)"
+#endif
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BA { float a[]; };
+layout(set = 0, binding = 1) readonly buffer BB { float b[]; };
+layout(set = 0, binding = 2) buffer BO { float o[]; };
+
+layout(push_constant) uniform PC {
+    uint ndim;
+    uint a_shape[4];
+    uint b_shape[4];
+    uint total;
+} pc;
+
+void main() {
+    const uint gid = gl_GlobalInvocationID.x;
+    if (gid >= pc.total) return;
+    uint rem = gid;
+    uint multi[4];
+    for (int i = int(pc.ndim) - 1; i >= 0; --i) {
+        const uint iu = uint(i);
+        multi[iu] = rem % pc.a_shape[iu];
+        rem /= pc.a_shape[iu];
+    }
+    // a strides (row-major)
+    uint astr[4];
+    astr[pc.ndim - 1u] = 1u;
+    for (int k = int(pc.ndim) - 2; k >= 0; --k) {
+        astr[uint(k)] = astr[uint(k) + 1u] * pc.a_shape[uint(k) + 1u];
+    }
+    // b strides: broadcast dim (b_shape==1) → stride 0
+    uint bstr[4];
+    bstr[pc.ndim - 1u] = 1u;
+    for (int k = int(pc.ndim) - 2; k >= 0; --k) {
+        bstr[uint(k)] = bstr[uint(k) + 1u] * pc.b_shape[uint(k) + 1u];
+    }
+    uint ao = 0u;
+    uint bo = 0u;
+    for (uint i = 0u; i < pc.ndim; ++i) {
+        ao += multi[i] * astr[i];
+        bo += multi[i] * (pc.b_shape[i] == 1u ? 0u : bstr[i]);
+    }
+#if RVC_OP == 1
+    o[gid] = a[ao] + b[bo];
+#else
+    o[gid] = a[ao] * b[bo];
+#endif
+}

@@ -38,10 +38,19 @@ import numpy as np
 from scipy import signal
 
 from runtime.dsp.f0 import f0_autocorrelation
+from runtime.infer_profile import profile_stage
+from runtime.infer_profile import record as _prof_add
 from runtime.dsp.resample import resample
 from runtime.ivf_index import IVFIndex
 from runtime.nn import interpolate_linear
-from runtime.retrieval import FeatureIndex, search_l2
+from runtime.retrieval import (
+    FeatureIndex,
+    search_l2,
+    search_l2_combined,
+    search_l2_residual,
+    search_l2_with_conditional_whiten,
+    search_l2_with_pitch_penalty,
+)
 
 __all__ = ["Pipeline", "change_rms"]
 
@@ -53,6 +62,141 @@ _WINDOW = 160
 
 # 检索近邻数（与原版 faiss index.search(k=8) 一致）
 _K_SEARCH = 8
+
+# ---- λ·Δpitch 音高惩罚检索（可选；pitch_penalty_lambda > 0 时启用）----
+# 目的：抑制"八度错配"（768 维 L2 很近但音高差一个八度）。索引 .npz 里
+# 不存 f0，故 db 侧 f0 由外部 .npy 提供（[N]，单位 Hz，与 pitchf 同；
+# 行序必须与索引行序一致）。
+_PITCH_DB_CACHE: dict = {}
+
+# ---- 同源约束检索（可选；retrieval_mode_v2 为 combined_* 时启用）----
+# 索引 .npz 不存源文件编号，故由外部 .npy 提供（[N] int，行序=索引行序，
+# 见 tools/build_source_ids.py）。
+_SOURCE_IDS_CACHE: dict = {}
+
+
+def _load_source_ids(path, n_rows):
+    """加载并缓存 db 侧源文件编号（[N] int，行序与索引行一致）。
+
+    长度必须等于索引行数：错位检索是静默错误，此处显式报错。
+    """
+    path = str(path)
+    key = (os.path.abspath(path), int(n_rows))
+    hit = _SOURCE_IDS_CACHE.get(key)
+    if hit is not None:
+        return hit
+    if not os.path.exists(path):
+        raise FileNotFoundError("source_ids_path 不存在: %s" % path)
+    arr = np.asarray(np.load(path, allow_pickle=False)).reshape(-1)
+    if arr.shape[0] != int(n_rows):
+        raise ValueError(
+            "source_ids_path 元素数 %d 与索引行数 %d 不一致（源编号与索引错位）"
+            % (arr.shape[0], int(n_rows)))
+    _SOURCE_IDS_CACHE[key] = arr
+    return arr
+
+
+def _load_pitch_db(path, n_rows, shift_semitones=0.0):
+    """加载并缓存 db 侧 f0（.npy，[N]，Hz，行序与索引行一致）。
+
+    长度必须等于索引行数：错位检索是静默错误，此处显式报错。
+
+    ``shift_semitones``：对 db 侧 f0 整体乘 ``2**(shift/12)``。query 侧
+    pitchf 已按 f0_up_key 移调（见 get_f0），若 db 侧训练 f0 不移调，
+    Δpitch 会整体偏移 f0_up_key 个半音，λ·Δpitch 惩罚随之失真。缓存键
+    包含 shift：不同 shift 不共用缓存。
+    """
+    path = str(path)
+    shift = float(shift_semitones or 0.0)
+    key = (os.path.abspath(path), int(n_rows), shift)
+    hit = _PITCH_DB_CACHE.get(key)
+    if hit is not None:
+        return hit
+    if not os.path.exists(path):
+        raise FileNotFoundError("pitch_db_path 不存在: %s" % path)
+    arr = np.asarray(np.load(path, allow_pickle=False), dtype=np.float32).reshape(-1)
+    if arr.shape[0] != int(n_rows):
+        raise ValueError(
+            "pitch_db_path 元素数 %d 与索引行数 %d 不一致（f0 与索引错位）"
+            % (arr.shape[0], int(n_rows)))
+    if shift != 0.0:
+        arr = arr * np.float32(pow(2.0, shift / 12.0))
+    _PITCH_DB_CACHE[key] = arr
+    return arr
+
+
+def _align_pitch_frames(pf, n):
+    """f0 帧序列 [m] → 对齐到 n 帧（尾部重复/裁剪，与 769 维 query 同一策略）。"""
+    pf = np.asarray(pf, dtype=np.float32).reshape(-1)
+    m = pf.shape[0]
+    if m == n:
+        return pf
+    if m == 0:
+        return np.zeros(n, dtype=np.float32)
+    if m < n:
+        return np.concatenate([pf, np.repeat(pf[-1:], n - m)])
+    return pf[:n]
+
+
+def _search_l2_penalized(qry, db, query_pitch, db_pitch, lam, k):
+    """λ·Δpitch 惩罚检索 → (纯 L2 距离 [F,kk], indices [F,kk])。
+
+    音高惩罚只用于**挑近邻**；返回 scores 仍是选中行的纯 L2 距离平方，
+    使下游 w = (1/score)**2 加权语义与无惩罚路径完全一致。
+    """
+    _pen_scores, ix = search_l2_with_pitch_penalty(
+        qry, db, query_pitch, db_pitch, k=k, lam=float(lam))
+    kk = ix.shape[1]
+    valid = ix >= 0
+    scores = np.full((qry.shape[0], kk), np.inf, dtype=np.float32)
+    if not valid.any():
+        return scores, ix
+    sel = db[np.where(valid, ix, 0)]                      # [F,kk,D]
+    q2 = np.einsum("fd,fd->f", qry, qry)[:, None]         # [F,1]
+    d2 = np.einsum("fkd,fkd->fk", sel, sel)               # [F,kk]
+    dot = np.einsum("fd,fkd->fk", qry, sel)               # [F,kk]
+    dist = q2 + d2 - 2.0 * dot
+    np.maximum(dist, 0.0, out=dist)
+    scores = np.where(valid, dist, np.inf).astype(np.float32, copy=False)
+    return scores, ix
+
+
+def _temporal_expand_query(qry, window):
+    """方向4：时序查询扩展——第 t 帧的 query 用 [t-window, t+window] 内
+    各帧按与第 t 帧的余弦相似度加权求和（边界帧 clamp 到可用帧）。
+
+    - qry: [L, D] float32（768 或 769 维均可，逐元素加权与维度无关）
+    - window: 前后各取多少帧（默认 1 → 三帧 [t-1, t, t+1]）
+    - 相似度取 max(cos, 0) 抑制不相关帧，行归一化后加权；全零时
+      回退原始单帧 query（保证至少等于旧行为，不引入 NaN）
+    - 返回 [L, D] float32
+
+    实现为向量化：idx[t, j] = clip(t + offset_j)，一次 einsum 求全部
+    相似度，再按权重 gather-加权，避免逐帧 Python 循环（长音频帧数几千）。
+    """
+    qry = np.asarray(qry, dtype=np.float32)
+    L = qry.shape[0]
+    if L == 0 or window <= 0:
+        return qry
+    window = int(window)
+    # 行 L2 归一（余弦相似度分母；零范数防除零）
+    norms = np.linalg.norm(qry, axis=1, keepdims=True)
+    norms = np.maximum(norms, np.float32(1e-12))
+    qn = qry / norms
+    # 偏移索引矩阵 [L, 2w+1]（clamp 到 [0, L-1]，边界帧自然复用端点帧）
+    offsets = np.arange(-window, window + 1, dtype=np.int64)
+    base = np.arange(L, dtype=np.int64)[:, None]
+    idx = np.clip(base + offsets[None, :], 0, L - 1)  # [L, 2w+1]
+    # 相似度 sim[t,j] = qn[t] · qn[idx[t,j]]
+    sims = np.einsum("td,tjd->tj", qn, qn[idx])  # [L, 2w+1]
+    sims = np.maximum(sims, 0.0)
+    ssum = sims.sum(axis=1, keepdims=True)  # [L, 1]
+    valid = ssum > np.float32(1e-12)
+    w = np.where(valid, sims / np.maximum(ssum, np.float32(1e-12)), 0.0)
+    out = np.einsum("tj,tjd->td", w, qry[idx])  # [L, D]
+    # 全零相似度行（理论上仅当所有邻帧正交）回退原 query
+    out = np.where(valid, out, qry)
+    return out.astype(np.float32, copy=False)
 
 # hubert 输入的整段 LayerNorm eps（runtime/models/hubert 的调用方约定）
 _HUBERT_LN_EPS = 1e-5
@@ -376,11 +520,6 @@ class Pipeline(object):
             index_rate=0.75, if_f0=True, version=2, protect=0.33,
             tgt_sr=48000, resample_sr=48000, rms_mix_rate=0.75,
         )
-
-    index_rate 说明（P2，2026-10-07）
-    --------------------------------
-    检索（index_rate > 0）会把训练集特征混入内容特征 `m_p`，用于
-    抑制音色泄漏（top1 检索替换策略）。index_rate 越高，检索特征占比越大。
     """
 
     def __init__(self, tgt_sr, config):
@@ -405,7 +544,7 @@ class Pipeline(object):
     # ------------------------------------------------------------------
     # get_f0
     # ------------------------------------------------------------------
-    def get_f0(self, x, p_len, f0_up_key, f0_method):
+    def get_f0(self, x, p_len, f0_up_key, f0_method, range_adapt=None):
         """基频提取（原版 pipeline.py 44-139 行）。
 
         - ``pm``：自相关法（``f0_autocorrelation``，对齐 parselmouth
@@ -467,12 +606,19 @@ class Pipeline(object):
             )
 
         # UV 帧线性插值（全部为 0 时保持原样，避免 np.interp 空表异常）
+        # RVC_INFER_KEEP_UV=1 时保留 uv=0（静音帧 f0 保持 0），用于
+        # 验证"训练不插值 + 推理不插值"的一致性（2026-10-24 底噪实验）
+        import os as _os_pipe
+        _keep_uv = _os_pipe.environ.get("RVC_INFER_KEEP_UV", "0").strip() == "1"
         uv = f0 == 0
-        if uv.any():
+        if uv.any() and not _keep_uv:
             voiced_idx = np.where(~uv)[0]
             if voiced_idx.size:
                 f0[uv] = np.interp(np.where(uv)[0], voiced_idx, f0[voiced_idx])
         f0 *= pow(2, f0_up_key / 12)
+        if isinstance(range_adapt, dict) and (range_adapt.get("mode", "off") or "off").strip().lower() != "off":
+            from runtime.range_adapt_runtime import adapt_f0 as _adapt_f0
+            f0 = np.asarray(_adapt_f0(f0, **range_adapt), dtype=np.float64)
         f0bak = f0.astype(np.float32).copy()  # [p_len] f32
         f0_mel = 1127 * np.log(1 + f0 / 700)
         f0_mel[f0_mel > 0] = (f0_mel[f0_mel > 0] - f0_mel_min) * 254 / (
@@ -480,14 +626,146 @@ class Pipeline(object):
         ) + 1
         f0_mel = np.clip(f0_mel, 1, 255)
         f0_coarse = np.rint(f0_mel).astype(np.int32)
+
+        # === F0 后处理（可选，env 控制，默认关）===
+        import os as _os_f0
+        # RVC_F0_QUANTILE=1 启用：F0 分位数映射，把输入音域拉到甘城分布。
+        # 只改 f0 通道，不改波形/共振峰。
+        if _os_f0.environ.get("RVC_F0_QUANTILE", "0").strip() == "1":
+            _q_path = _os_f0.environ.get("RVC_F0_QUANTILE_PATH", "")
+            if _q_path and os.path.isfile(_q_path):
+                _gan_q = np.load(_q_path).astype(np.float64)  # [101] 分位点
+                f0bak = self._quantile_map_f0(f0bak, _gan_q)
+                # 重算 f0_coarse（保持和 f0bak 一致）
+                f0_mel2 = 1127 * np.log(1 + f0bak / 700)
+                f0_mel2[f0_mel2 > 0] = (f0_mel2[f0_mel2 > 0] - f0_mel_min) * 254 / (
+                    f0_mel_max - f0_mel_min
+                ) + 1
+                f0_mel2 = np.clip(f0_mel2, 1, 255)
+                f0_coarse = np.rint(f0_mel2).astype(np.int32)
+
+        # RVC_F0_SMOOTH=1 启用：平滑 f0 曲线，压颤音抖动，保持中位数。
+        # 唱歌场景：不跑调（中位数不变），只压抖动和滑音粗糙度。
+        if _os_f0.environ.get("RVC_F0_SMOOTH", "0").strip() == "1":
+            f0bak = self._smooth_f0(f0bak)
+
         return f0_coarse, f0bak
+
+    def _quantile_map_f0(self, f0bak, gan_q):
+        """F0 分位数映射：把输入 f0 分布拉到甘城分布。
+
+        Args:
+            f0bak: [p_len] float32 f0 曲线（Hz）
+            gan_q: [101] float64 甘城分位点表
+        """
+        f0 = np.asarray(f0bak, dtype=np.float64).copy()
+        voiced = f0 > 0
+        if voiced.sum() < 10:
+            return f0bak
+
+        src = f0[voiced]
+        # 输入帧的经验分位 rank / n 映射到甘城分位表
+        ranks = src.argsort().argsort() / max(1, len(src) - 1)
+        idx = np.clip((ranks * (len(gan_q) - 1)).astype(int), 0, len(gan_q) - 1)
+        out = gan_q[idx]
+        # 限幅 ±12 半音（防过度拉伸）
+        out = np.clip(out, src * 2**(-12/12), src * 2**(12/12))
+        # 混合系数（env 控制，默认 1.0 全量映射）
+        import os as _os_q
+        alpha = float(_os_q.environ.get("RVC_F0_QUANTILE_ALPHA", "1.0"))
+        out = (1 - alpha) * src + alpha * out
+        f0[voiced] = out
+        return f0.astype(np.float32)
+
+    def _smooth_f0(self, f0bak, strength=0.7, sigma=6, max_shift_semitones=2.0):
+        """F0 平滑：压颤音抖动，保持中位数，限制偏移范围。
+
+        Args:
+            f0bak: [p_len] float32 f0 曲线（Hz）
+            strength: 0~1，平滑程度。0=不动，1=完全用平滑值
+            sigma: 高斯核标准差（帧），越大越平滑
+            max_shift_semitones: 最大偏移（半音），超过的部分被裁剪
+        """
+        import os as _os_f0
+        _strength = float(_os_f0.environ.get("RVC_F0_SMOOTH_STRENGTH", str(strength)))
+        _sigma = int(_os_f0.environ.get("RVC_F0_SMOOTH_SIGMA", str(sigma)))
+        _max_semi = float(_os_f0.environ.get("RVC_F0_SMOOTH_MAX_SEMI", str(max_shift_semitones)))
+
+        f0 = np.asarray(f0bak, dtype=np.float64).copy()
+        voiced = f0 > 0
+        if voiced.sum() < 10:
+            return f0bak
+
+        f0_v = f0[voiced].copy()
+        median_v = float(np.median(f0_v))
+
+        # 1. 边界延拓：首尾各复制 sigma*3 帧，避免零填充振铃
+        pad_n = _sigma * 3
+        f0_padded = np.concatenate([
+            np.full(pad_n, f0_v[0]),
+            f0_v,
+            np.full(pad_n, f0_v[-1]),
+        ])
+
+        # 2. 高斯平滑（在延拓后的序列上）
+        k = np.exp(-0.5 * (np.arange(-3*_sigma, 3*_sigma+1) / _sigma) ** 2)
+        k = k / k.sum()
+        f0_smooth_padded = np.convolve(f0_padded, k, mode="same")
+        # 裁掉延拓部分
+        f0_smooth = f0_smooth_padded[pad_n:pad_n + len(f0_v)]
+
+        # 3. 保持中位数
+        offset = median_v - np.median(f0_smooth)
+        f0_smooth = f0_smooth + offset
+
+        # 4. 限制偏移范围（半音）
+        ratio = f0_smooth / np.maximum(f0_v, 1e-9)
+        semitones = 12 * np.log2(np.maximum(ratio, 1e-9))
+        semitones = np.clip(semitones, -_max_semi, _max_semi)
+        ratio_clipped = 2 ** (semitones / 12)
+        f0_smooth_clipped = f0_v * ratio_clipped
+
+        # 5. 连续性约束：相邻帧比值超阈值时强制拉平
+        # 唱歌旋律中相邻帧 f0 变化通常 < 1 个半音，超过 2 半音视为跳变
+        max_jump_semi = float(_os_f0.environ.get("RVC_F0_SMOOTH_MAX_JUMP", "2.0"))
+        if len(f0_smooth_clipped) > 1:
+            for i in range(1, len(f0_smooth_clipped)):
+                prev = f0_smooth_clipped[i-1]
+                cur = f0_smooth_clipped[i]
+                if prev > 0 and cur > 0:
+                    jump = abs(12 * np.log2(cur / prev))
+                    if jump > max_jump_semi:
+                        # 限制到 max_jump_semi 内
+                        direction = 1 if cur > prev else -1
+                        f0_smooth_clipped[i] = prev * (2 ** (direction * max_jump_semi / 12))
+
+        # 6. 混合
+        f0_mixed = (1 - _strength) * f0_v + _strength * f0_smooth_clipped
+
+        # 7. 再次对齐中位数
+        offset2 = median_v - np.median(f0_mixed)
+        f0_mixed = f0_mixed + offset2
+
+        # 8. 安全裁剪
+        f0_mixed = np.clip(f0_mixed, median_v * 0.5, median_v * 2.0)
+
+        out = f0.copy()
+        out[voiced] = f0_mixed.astype(np.float64)
+        return out.astype(np.float32)
 
     # ------------------------------------------------------------------
     # vc（单块）
     # ------------------------------------------------------------------
     def _vc_prepare(self, model, sid, audio0, pitch, pitchf, times,
                     index, index_vectors, index_rate, version, protect,
-                    feats=None, retrieval_mode="ivf", brute_mix=0.0):
+                    feats=None, retrieval_mode="ivf", brute_mix=0.0,
+                    pitch_aware=False, pitch_weight=0.1,
+                    pitch_penalty_lambda=0.0, pitch_db_path=None,
+                    pitch_db_shift_semitones=0.0,
+                    retrieval_mode_v2="l2", n_segments=6,
+                    temporal_expansion=False, temporal_window=1,
+                    dynamic_index_rate=False, uv_index_rate=0.3,
+                    source_ids_path=None, max_per_source=2, coarse_k=64):
         """P2：单块变声**准备**（feats → 检索混合 → 2× 插值 → pitchff 保护）。
 
         与 ``vc()`` 完全相同的准备段（数值逐位一致），但不执行
@@ -512,24 +790,199 @@ class Pipeline(object):
             # 官方 infer/vc/pipeline.py 直接喂 raw 音频（do_normalize: false），
             # 不再做整段 LayerNorm（_normalize_for_hubert 曾导致特征相对偏差
             # 38%+，检索索引也是 raw 特征构建的，norm 特征整体错位）。
-            feats = model.encode(
-                audio0[None, :], version=_as_version(version)
-            )  # [1, L, D]
+            with profile_stage("prepare.hubert_encode"):
+                feats = model.encode(
+                    audio0[None, :], version=_as_version(version)
+                )  # [1, L, D]
+
+        # === 实验 2：推理特征统计量归一化（env 控制，默认关）===
+        # RVC_FEAT_NORM=1 时，把输入特征的 per-utterance mean/std 对齐到甘城全局统计量。
+        # 目的：验证"一阶二阶统计量对齐"能否改善音色相似度。
+        # 用法：python run.py --audio xxx.wav --model xxx --out xxx.wav
+        #       env RVC_FEAT_NORM=1 时生效
+        import os as _os_fn
+        if _os_fn.environ.get("RVC_FEAT_NORM", "0").strip() == "1":
+            _fn_mean_path = _os_fn.environ.get(
+                "RVC_FEAT_NORM_MEAN",
+                str(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "_diag", "gan_feat_mean.npy")),
+            )
+            _fn_std_path = _os_fn.environ.get(
+                "RVC_FEAT_NORM_STD",
+                str(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "_diag", "gan_feat_std.npy")),
+            )
+            if os.path.isfile(_fn_mean_path) and os.path.isfile(_fn_std_path):
+                _gan_mean = np.load(_fn_mean_path).astype(np.float32)  # [D]
+                _gan_std = np.load(_fn_std_path).astype(np.float32)    # [D]
+                _src_mean = feats[0].mean(axis=0, keepdims=True)       # [1, D]
+                _src_std = feats[0].std(axis=0, keepdims=True) + 1e-9  # [1, D]
+                feats[0] = (feats[0] - _src_mean) / _src_std * _gan_std + _gan_mean
+                feats[0] = feats[0].astype(np.float32)
+
+        # === 前置层：条件 AdaIN（env RVC_PRESTAGE=1 时生效）===
+        if _os_fn.environ.get("RVC_PRESTAGE", "0").strip() == "1":
+            if not hasattr(self, "_prestage"):
+                from runtime.prestage import PreStage
+                _ps_dir = _os_fn.environ.get("RVC_PRESTAGE_STAT_DIR", "")
+                if _ps_dir and os.path.isdir(_ps_dir):
+                    self._prestage = PreStage(_ps_dir)
+                else:
+                    self._prestage = None
+            if self._prestage is not None:
+                _pf = np.asarray(pitchf, dtype=np.float32)[0] if pitchf is not None else np.zeros(feats.shape[1])
+                feats[0] = self._prestage(feats[0], _pf)
+
+        # === 线A方向1：Whitening-Coloring 协方差对齐（env RVC_WC=1 时生效）===
+        if _os_fn.environ.get("RVC_WC", "0").strip() == "1":
+            if not hasattr(self, "_wc"):
+                from runtime.whitening_coloring import WhiteningColoring
+                _wc_dir = _os_fn.environ.get("RVC_WC_STAT_DIR", "")
+                if _wc_dir and os.path.isdir(_wc_dir):
+                    try:
+                        self._wc = WhiteningColoring(_wc_dir)
+                    except Exception as _e:
+                        print(f"[WC] 初始化失败: {_e}")
+                        self._wc = None
+                else:
+                    self._wc = None
+            if self._wc is not None:
+                # === 线A F0 修正：WC 后把 F0 敏感维回退到 WC 前（env RVC_WC_F0FIX=1）===
+                # 目的：WC 全局协方差对齐会把输出 F0 推高（输入A +33Hz/+1.6 半音），
+                # 这里只把"F0 敏感维"（甘城 4 桶均值方差大的维）向原始特征回退，其余保留 WC。
+                # 不设 RVC_WC_F0FIX = 完全原版行为。
+                _f0fix_pre = None
+                if _os_fn.environ.get("RVC_WC_F0FIX", "0").strip() == "1":
+                    _f0fix_pre = feats[0].copy()
+                # 传入 pitchf 让 WC 能识别静音帧（修复静音段电音跳声）
+                _wc_pf = np.asarray(pitchf, dtype=np.float32)[0] if pitchf is not None else None
+                feats[0] = self._wc(feats[0], _wc_pf)
+                if _f0fix_pre is not None:
+                    if not hasattr(self, "_wc_f0fix"):
+                        from runtime.wc_f0_correct import WC_F0Correct
+                        try:
+                            self._wc_f0fix = WC_F0Correct.from_env(_os_fn.environ)
+                        except Exception as _e:
+                            print(f"[WC_F0FIX] 初始化失败: {_e}")
+                            self._wc_f0fix = None
+                    if getattr(self, "_wc_f0fix", None) is not None:
+                        try:
+                            feats[0] = self._wc_f0fix(feats[0], _f0fix_pre, pitchf)
+                        except Exception as _e:
+                            print(f"[WC_F0FIX] 应用失败: {_e}")
+
+        # === 线A方向2：输入侧风格迁移候选（env RVC_STYLE_MODE 时生效）===
+        # mode: codebook / hist / ref，互斥；不设 = 原版行为
+        _style_mode = _os_fn.environ.get("RVC_STYLE_MODE", "").strip().lower()
+        if _style_mode:
+            if not hasattr(self, "_style"):
+                from runtime.input_style import build_styler
+                try:
+                    self._style = build_styler(_style_mode, _os_fn.environ)
+                except Exception as _e:
+                    print(f"[Style] 初始化失败: {_e}")
+                    self._style = None
+            if getattr(self, "_style", None) is not None:
+                try:
+                    feats[0] = self._style(feats[0])
+                except Exception as _e:
+                    print(f"[Style] 应用失败: {_e}")
+
+        # === 线A方向3：反向思维——最小干预式输入修正（env RVC_REV 时生效）===
+        # 三个候选（topdim / pca_res / svd_e），互斥；不设 = 原版行为
+        _rev_mode = _os_fn.environ.get("RVC_REV", "").strip().lower()
+        if _rev_mode:
+            if not hasattr(self, "_rev"):
+                from runtime.reverse_intervention import build_reverse
+                try:
+                    self._rev = build_reverse(_rev_mode, _os_fn.environ)
+                except Exception as _e:
+                    print(f"[Rev] 初始化失败: {_e}")
+                    self._rev = None
+            if getattr(self, "_rev", None) is not None:
+                try:
+                    feats[0] = self._rev(feats[0])
+                except Exception as _e:
+                    print(f"[Rev] 应用失败: {_e}")
+
         if protect < 0.5 and pitch is not None and pitchf is not None:
             feats0 = feats.copy()
 
+        _t_ret = ttime()
         if index is not None and index_rate != 0 and index.ntotal > 0:
             npy = np.asarray(feats[0], dtype=np.float32)  # [L, D]
+            # ---- P3：769 维（768 hubert + 1 pitch）索引的检索 query ----
+            # 索引维度为 769 且 pitch_aware=True 时，query 追加一维 pitch 嵌入
+            # log(1 + f0/700) * (sqrt(768)*pitch_weight)（与训练侧归一化一致）；
+            # 检索结果只取前 768 维参与加权混合，feats 仍是 768 维。
+            qry = npy
+            n_feat = npy.shape[1]
+            if pitch_aware and pitchf is not None and n_feat == 768:
+                idx_dim = None
+                if index_vectors is not None:
+                    idx_dim = int(index_vectors.shape[1])
+                else:
+                    _full_chk = getattr(index, "_vectors", None)
+                    if _full_chk is not None:
+                        idx_dim = int(_full_chk.shape[1])
+                if idx_dim == 769:
+                    pf_a = np.asarray(pitchf, dtype=np.float32)[0]  # [P]
+                    n = npy.shape[0]
+                    m = pf_a.shape[0]
+                    if m != n:
+                        if m == 0:
+                            pf_a = np.zeros(n, dtype=np.float32)
+                        elif m < n:
+                            pf_a = np.concatenate(
+                                [pf_a, np.repeat(pf_a[-1:], n - m)]
+                            )
+                        else:
+                            pf_a = pf_a[:n]
+                    p_emb = np.log1p(pf_a / 700.0) * (
+                        np.sqrt(768.0) * float(pitch_weight)
+                    )
+                    qry = np.concatenate([npy, p_emb[:, None]], axis=1)  # [L, 769]
+            if temporal_expansion and int(temporal_window or 0) > 0:
+                qry = _temporal_expand_query(qry, int(temporal_window))
             # ---- 双检索路径（B4）：IVF 近似（对齐 faiss）与全量暴力 ----
             # retrieval_mode: "ivf"（默认，正版语义）| "brute"（暴力为主）
             # brute_mix: 0~1，把另一路检索结果按比例混入主结果
             #  （mode=ivf 时 mix 混入暴力结果；mode=brute 时 mix 混入 IVF 结果）。
             ivf_blend = None   # IVF 近似检索的加权混合特征
             brute_blend = None  # 全量暴力检索的加权混合特征
+            # ---- λ·Δpitch 音高惩罚（可选）：索引不存 f0，db 侧 f0 由外部
+            # .npy（pitch_db_path，[N] Hz，行序=索引行序）提供。仅对纯 L2
+            # 暴力检索生效；769 维索引已含音高维，无需重复；IVF 严格桶
+            # 检索无音高惩罚实现 → 显式报错而非静默忽略。
+            lam = float(pitch_penalty_lambda or 0.0)
+            db_pitch = None
+            q_pitch = None
+            if lam > 0.0:
+                if getattr(index, "vectors_by_rows", None) is not None and index_vectors is None:
+                    raise NotImplementedError(
+                        "pitch_penalty_lambda 暂只支持全量暴力检索（.npz "
+                        "FeatureIndex）；IVF 倒排桶检索尚无音高惩罚实现，"
+                        "请改用 .npz 索引或将 pitch_penalty_lambda 设为 0。")
+                if qry.shape[1] != 768:
+                    raise ValueError(
+                        "pitch_penalty_lambda > 0 只适用于 768 维索引"
+                        "（当前 query 维度 %d：769 维索引已含音高维，无需重复惩罚）"
+                        % qry.shape[1])
+                if pitchf is None:
+                    raise ValueError("pitch_penalty_lambda > 0 需要 pitchf（f0）")
+                if not pitch_db_path:
+                    raise ValueError(
+                        "pitch_penalty_lambda > 0 时必须提供 pitch_db_path"
+                        "（索引不存 f0，需外部 [N] 维 f0 .npy）")
+                db_pitch = _load_pitch_db(
+                    pitch_db_path, int(index.ntotal),
+                    shift_semitones=pitch_db_shift_semitones)
+                q_pitch = _align_pitch_frames(
+                    np.asarray(pitchf, dtype=np.float32)[0], qry.shape[0])
             if getattr(index, "vectors_by_rows", None) is not None and index_vectors is None:
                 # IVFIndex：严格逐行桶检索（对齐 faiss nprobe 语义，B4）
-                ivf_score, ivf_ix = _ivf_strict_search(index, npy, k=_K_SEARCH)
+                ivf_score, ivf_ix = _ivf_strict_search(index, qry, k=_K_SEARCH)
                 ivf_blk = index.vectors_by_rows(ivf_ix)
+                if ivf_blk.shape[-1] != n_feat:
+                    ivf_blk = ivf_blk[..., :n_feat]
                 w = np.square(1.0 / ivf_score)
                 w /= np.maximum(w.sum(axis=1, keepdims=True), 1e-12)
                 ivf_blend = np.sum(ivf_blk * w[:, :, None], axis=1)
@@ -537,15 +990,91 @@ class Pipeline(object):
                 if retrieval_mode == "brute" or brute_mix > 0:
                     full = getattr(index, "_vectors", None)
                     if full is not None:
-                        sc, ix = search_l2(npy, full, k=_K_SEARCH)
+                        if db_pitch is not None:
+                            sc, ix = _search_l2_penalized(
+                                qry, full, q_pitch, db_pitch, lam, _K_SEARCH)
+                        else:
+                            sc, ix = search_l2(qry, full, k=_K_SEARCH)
                         blk = full[ix]
+                        if blk.shape[-1] != n_feat:
+                            blk = blk[..., :n_feat]
                         w = np.square(1.0 / sc)
                         w /= np.maximum(w.sum(axis=1, keepdims=True), 1e-12)
                         brute_blend = np.sum(blk * w[:, :, None], axis=1)
             elif index_vectors is not None:
                 # FeatureIndex：全量暴力（原语义）
-                sc, ix = search_l2(npy, index_vectors, k=_K_SEARCH)
+                # ---- 新检索模式（retrieval_mode_v2）----
+                # "l2": 原 L2 + 可选 λΔpitch（默认，旧行为）
+                # "residual": 残差化检索（扣掉音高能解释的特征部分）
+                # "conditional_whiten": 条件马氏（按音高分段，段内白化）
+                _mode_v2 = str(retrieval_mode_v2 or "l2")
+                if _mode_v2 in ("combined_residual",
+                                "combined_conditional_whiten"):
+                    # 融合检索：距离空间（残差/条件白化）粗排 top-coarse_k，
+                    # 再做同源约束（每源最多 max_per_source 帧）。
+                    if q_pitch is None or db_pitch is None:
+                        if not pitch_db_path:
+                            raise ValueError(
+                                "retrieval_mode_v2=%r 需要 pitch_db_path" % _mode_v2)
+                        db_pitch = _load_pitch_db(
+                            pitch_db_path, int(index.ntotal),
+                            shift_semitones=pitch_db_shift_semitones)
+                        q_pitch = _align_pitch_frames(
+                            np.asarray(pitchf, dtype=np.float32)[0],
+                            qry.shape[0]) if pitchf is not None else None
+                    if q_pitch is None:
+                        raise ValueError(
+                            "retrieval_mode_v2=%r 需要 pitchf" % _mode_v2)
+                    if not source_ids_path:
+                        raise ValueError(
+                            "retrieval_mode_v2=%r 需要 source_ids_path" % _mode_v2)
+                    _sid_db = _load_source_ids(
+                        source_ids_path, int(index.ntotal))
+                    _cm = ("conditional_whiten"
+                           if _mode_v2.endswith("conditional_whiten")
+                           else "residual")
+                    sc, ix = search_l2_combined(
+                        qry, index_vectors, q_pitch, db_pitch, _sid_db,
+                        k=_K_SEARCH, mode=_cm,
+                        max_per_source=int(max_per_source),
+                        coarse_k=int(coarse_k), n_segments=int(n_segments))
+                elif _mode_v2 == "residual":
+                    if q_pitch is None or db_pitch is None:
+                        if not pitch_db_path:
+                            raise ValueError(
+                                "retrieval_mode_v2='residual' 需要 pitch_db_path")
+                        db_pitch = _load_pitch_db(
+                            pitch_db_path, int(index.ntotal),
+                            shift_semitones=pitch_db_shift_semitones)
+                        q_pitch = _align_pitch_frames(
+                            np.asarray(pitchf, dtype=np.float32)[0], qry.shape[0]) if pitchf is not None else None
+                    if q_pitch is None:
+                        raise ValueError("retrieval_mode_v2='residual' 需要 pitchf")
+                    sc, ix = search_l2_residual(
+                        qry, index_vectors, q_pitch, db_pitch, k=_K_SEARCH)
+                elif _mode_v2 == "conditional_whiten":
+                    if q_pitch is None or db_pitch is None:
+                        if not pitch_db_path:
+                            raise ValueError(
+                                "retrieval_mode_v2='conditional_whiten' 需要 pitch_db_path")
+                        db_pitch = _load_pitch_db(
+                            pitch_db_path, int(index.ntotal),
+                            shift_semitones=pitch_db_shift_semitones)
+                        q_pitch = _align_pitch_frames(
+                            np.asarray(pitchf, dtype=np.float32)[0], qry.shape[0]) if pitchf is not None else None
+                    if q_pitch is None:
+                        raise ValueError("retrieval_mode_v2='conditional_whiten' 需要 pitchf")
+                    sc, ix = search_l2_with_conditional_whiten(
+                        qry, index_vectors, q_pitch, db_pitch,
+                        k=_K_SEARCH, n_segments=int(n_segments))
+                elif db_pitch is not None:
+                    sc, ix = _search_l2_penalized(
+                        qry, index_vectors, q_pitch, db_pitch, lam, _K_SEARCH)
+                else:
+                    sc, ix = search_l2(qry, index_vectors, k=_K_SEARCH)
                 blk = index_vectors[ix]
+                if blk.shape[-1] != n_feat:
+                    blk = blk[..., :n_feat]
                 w = np.square(1.0 / sc)
                 w /= np.maximum(w.sum(axis=1, keepdims=True), 1e-12)
                 brute_blend = np.sum(blk * w[:, :, None], axis=1)
@@ -561,13 +1090,30 @@ class Pipeline(object):
             else:
                 blend = (1.0 - brute_mix) * ivf_blend + brute_mix * brute_blend
             if blend is not None:
-                feats = (
-                    blend[None, :, :] * index_rate + feats * (1 - index_rate)
-                )
+                if dynamic_index_rate and pitchf is not None:
+                    # 方向1：逐帧动态 index_rate —— 浊音帧（pitchf > 50Hz，
+                    # 与 get_f0 的 f0_min 一致）用 index_rate，清音/静音帧用
+                    # uv_index_rate（减少检索特征注入，抑制清音处的音色污染）。
+                    # pitchf 尾部补齐/裁剪到检索帧数 L（与 769 维 query 同一策略）。
+                    pf_a = _align_pitch_frames(
+                        np.asarray(pitchf, dtype=np.float32)[0], qry.shape[0]
+                    )
+                    ir_t = np.where(
+                        pf_a > 50.0, float(index_rate), float(uv_index_rate)
+                    ).astype(np.float32)  # [L]
+                    ir_c = ir_t[None, :, None]  # [1, L, 1]
+                    feats = blend[None, :, :] * ir_c + feats * (1.0 - ir_c)
+                else:
+                    feats = (
+                        blend[None, :, :] * index_rate + feats * (1 - index_rate)
+                    )
 
-        feats = interpolate_linear(feats.transpose(0, 2, 1), scale_factor=2).transpose(
-            0, 2, 1
-        )
+        _prof_add("prepare.retrieval", ttime() - _t_ret)
+        _t_up = ttime()
+        with profile_stage("prepare.upsample2x"):
+            feats = interpolate_linear(feats.transpose(0, 2, 1), scale_factor=2).transpose(
+                0, 2, 1
+            )
         if protect < 0.5 and pitch is not None and pitchf is not None:
             feats0 = interpolate_linear(
                 feats0.transpose(0, 2, 1), scale_factor=2
@@ -611,6 +1157,7 @@ class Pipeline(object):
 
         sid_arr = np.asarray([sid], dtype=np.int64)
         times[0] += t1 - t0
+        _prof_add("prepare.tail(protect+align)", t1 - _t_up)
         return {"feats": feats, "pitch": pitch, "pitchf": pitchf, "sid_arr": sid_arr}
 
     def vc(
@@ -630,6 +1177,21 @@ class Pipeline(object):
         feats=None,
         retrieval_mode="ivf",
         brute_mix=0.0,
+        pitch_aware=False,
+        pitch_weight=0.1,
+        pitch_penalty_lambda=0.0,
+        pitch_db_path=None,
+        pitch_db_shift_semitones=0.0,
+        temporal_expansion=False,
+        temporal_window=1,
+        dynamic_index_rate=False,
+        uv_index_rate=0.3,
+        retrieval_mode_v2="l2",
+        n_segments=6,
+        source_ids_path=None,
+        max_per_source=2,
+        coarse_k=64,
+        range_adapt=None,
     ):
         """单块变声（原版 pipeline.py 141-253 行）。
 
@@ -658,11 +1220,25 @@ class Pipeline(object):
         （FeatureIndex 由 _resolve_index 物化；IVFIndex 传 None，检索走
         index.search + index.vectors_by_rows，见 _resolve_index）。
         """
-        prep = self._vc_prepare(
-            model, sid, audio0, pitch, pitchf, times, index, index_vectors,
-            index_rate, version, protect, feats=feats,
-            retrieval_mode=retrieval_mode, brute_mix=brute_mix,
-        )
+        with profile_stage("vc.host_prepare"):
+            prep = self._vc_prepare(
+                model, sid, audio0, pitch, pitchf, times, index, index_vectors,
+                index_rate, version, protect, feats=feats,
+                retrieval_mode=retrieval_mode, brute_mix=brute_mix,
+                pitch_aware=pitch_aware, pitch_weight=pitch_weight,
+                pitch_penalty_lambda=pitch_penalty_lambda,
+                pitch_db_path=pitch_db_path,
+                pitch_db_shift_semitones=pitch_db_shift_semitones,
+                temporal_expansion=temporal_expansion,
+                temporal_window=temporal_window,
+                dynamic_index_rate=dynamic_index_rate,
+                uv_index_rate=uv_index_rate,
+                retrieval_mode_v2=retrieval_mode_v2,
+                n_segments=n_segments,
+                source_ids_path=source_ids_path,
+                max_per_source=max_per_source,
+                coarse_k=coarse_k,
+            )
         if prep["pitch"] is None or prep["pitchf"] is None:
             raise NotImplementedError(
                 "本项目仅支持 f0 引导模型（if_f0=True）；"
@@ -676,13 +1252,14 @@ class Pipeline(object):
         feats_pb = None
         try:
             feats_pb = _persist_feats_gpu(prep["feats"])
-            audio1 = net_g.infer(
-                np.asarray(prep["feats"], dtype=np.float32),
-                prep["pitch"],
-                prep["pitchf"],
-                prep["sid_arr"],
-                phone_gpu=feats_pb,
-            )[0, 0]
+            with profile_stage("vc.net_g.infer"):
+                audio1 = net_g.infer(
+                    np.asarray(prep["feats"], dtype=np.float32),
+                    prep["pitch"],
+                    prep["pitchf"],
+                    prep["sid_arr"],
+                    phone_gpu=feats_pb,
+                )[0, 0]
         finally:
             if feats_pb is not None:
                 feats_pb.free()
@@ -715,6 +1292,21 @@ class Pipeline(object):
         slice_length=0,
         retrieval_mode="ivf",
         brute_mix=0.0,
+        pitch_aware=False,
+        pitch_weight=0.1,
+        pitch_penalty_lambda=0.0,
+        pitch_db_path=None,
+        pitch_db_shift_semitones=0.0,
+        temporal_expansion=False,
+        temporal_window=1,
+        dynamic_index_rate=False,
+        uv_index_rate=0.3,
+        retrieval_mode_v2="l2",
+        n_segments=6,
+        source_ids_path=None,
+        max_per_source=2,
+        coarse_k=64,
+        range_adapt=None,
     ):
         """离线全流程（原版 pipeline.py 255-410 行）。
 
@@ -750,6 +1342,7 @@ class Pipeline(object):
            ``tgt_sr != resample_sr >= 16000`` 时重采样；峰值归一 0.99 → int16。
         返回 ``(tgt_sr, audio_int16)``。
         """
+        _t_pipe = ttime()
         index, index_vectors = self._resolve_index(file_index, index_rate)
         if slice_length is None:
             slice_length = 0
@@ -761,8 +1354,9 @@ class Pipeline(object):
         if slice_length > 0:
             t_max = int(slice_length * self.sr)
 
-        audio = np.asarray(audio, dtype=np.float32)
-        audio = signal.filtfilt(_BH, _AH, audio)
+        with profile_stage("preprocess(hp+split)"):
+            audio = np.asarray(audio, dtype=np.float32)
+            audio = signal.filtfilt(_BH, _AH, audio)
 
         # --- 静音/长音切分 ---
         audio_pad = np.pad(audio, (self.window // 2, self.window // 2), mode="reflect")
@@ -805,7 +1399,8 @@ class Pipeline(object):
                 b = min(bp + self.t_pad2 + self.window, audio_pad_f0.shape[0])
                 seg_pad = audio_pad_f0[ap:b]
                 p_len_seg = seg_pad.shape[0] // self.window
-                pi, pfi = self.get_f0(seg_pad, p_len_seg, f0_up_key, f0_method)
+                with profile_stage("f0.rmvpe/pool"):
+                    pi, pfi = self.get_f0(seg_pad, p_len_seg, f0_up_key, f0_method, range_adapt=range_adapt)
                 core_n = max(1, (bp - ap) // self.window)
                 pitch_parts.append(pi[:core_n])
                 pitchf_parts.append(pfi[:core_n])
@@ -816,6 +1411,7 @@ class Pipeline(object):
             pitchf = pitchf[None, :]  # [1, P] f32
         t2 = ttime()
         times[1] += t2 - t1
+        _prof_add("f0(get_f0)", t2 - t1)
         audio_pad = np.pad(audio, (self.t_pad, self.t_pad), mode="reflect")
 
         # --- 分块合成（P2：多块并行）---
@@ -924,6 +1520,19 @@ class Pipeline(object):
                         index, index_vectors, index_rate, version, protect,
                         feats=(blk_feats.get(idx) if blk_feats is not None else None),
                         retrieval_mode=retrieval_mode, brute_mix=brute_mix,
+                        pitch_aware=pitch_aware, pitch_weight=pitch_weight,
+                        pitch_penalty_lambda=pitch_penalty_lambda,
+                        pitch_db_path=pitch_db_path,
+                        pitch_db_shift_semitones=pitch_db_shift_semitones,
+                        temporal_expansion=temporal_expansion,
+                        temporal_window=temporal_window,
+                        dynamic_index_rate=dynamic_index_rate,
+                        uv_index_rate=uv_index_rate,
+                        retrieval_mode_v2=retrieval_mode_v2,
+                        n_segments=n_segments,
+                        source_ids_path=source_ids_path,
+                        max_per_source=max_per_source,
+                        coarse_k=coarse_k,
                     )
                     # 全量 dec 语义（skip_head=None）：与逐块 vc() 的 infer 输入
                     # 完全一致（z 全段 + 全量 cumsum 相位）→ 批量与逐块逐位一致。
@@ -992,10 +1601,25 @@ class Pipeline(object):
                 feats=(blk_feats.get(idx) if blk_feats is not None else None),
                 retrieval_mode=retrieval_mode,
                 brute_mix=brute_mix,
+                pitch_aware=pitch_aware,
+                pitch_weight=pitch_weight,
+                pitch_penalty_lambda=pitch_penalty_lambda,
+                pitch_db_path=pitch_db_path,
+                pitch_db_shift_semitones=pitch_db_shift_semitones,
+                temporal_expansion=temporal_expansion,
+                temporal_window=temporal_window,
+                dynamic_index_rate=dynamic_index_rate,
+                uv_index_rate=uv_index_rate,
+                retrieval_mode_v2=retrieval_mode_v2,
+                n_segments=n_segments,
+                source_ids_path=source_ids_path,
+                max_per_source=max_per_source,
+                coarse_k=coarse_k,
             )[self.t_pad_tgt : -self.t_pad_tgt]
             return out
 
         results = [None] * len(bounds)  # 与 bounds 同序 → 拼接顺序不变
+        _t_blocks = ttime()
 
         # ────────────────────────────────────────────────────────────
         # T3.2：块间 CPU/GPU 软件流水（dec 下载延迟，**零新线程**）
@@ -1051,6 +1675,19 @@ class Pipeline(object):
                     index, index_vectors, index_rate, version, protect,
                     feats=blk_feats.get(idx),
                     retrieval_mode=retrieval_mode, brute_mix=brute_mix,
+                    pitch_aware=pitch_aware, pitch_weight=pitch_weight,
+                    pitch_penalty_lambda=pitch_penalty_lambda,
+                    pitch_db_path=pitch_db_path,
+                    pitch_db_shift_semitones=pitch_db_shift_semitones,
+                    temporal_expansion=temporal_expansion,
+                    temporal_window=temporal_window,
+                    dynamic_index_rate=dynamic_index_rate,
+                    uv_index_rate=uv_index_rate,
+                    retrieval_mode_v2=retrieval_mode_v2,
+                    n_segments=n_segments,
+                    source_ids_path=source_ids_path,
+                    max_per_source=max_per_source,
+                    coarse_k=coarse_k,
                 )
 
             def _submit(idx, prep, blk_t):
@@ -1199,18 +1836,56 @@ class Pipeline(object):
                                     "块 %d/%d" % (done_chunks, total_chunks))
         # 按块序拼接（results 为 list，索引即块序）；空块（None）跳过
         audio_opt = np.concatenate([r for r in results if r is not None])
+        _prof_add("blocks_total", ttime() - _t_blocks)
 
         # --- 后处理 ---
+        _t_post = ttime()
         if rms_mix_rate != 1:
             audio_opt = change_rms(audio, audio_opt, 16000, tgt_sr, rms_mix_rate)
         if tgt_sr != resample_sr >= 16000:
             audio_opt = resample(audio_opt, tgt_sr, resample_sr, method="fft")
+        # === 后置层：推理音色校正（env RVC_TIMBRE_CORRECT=1 时生效）===
+        import os as _os_tc
+        if _os_tc.environ.get("RVC_TIMBRE_CORRECT", "0").strip() == "1":
+            _tc_stat_path = _os_tc.environ.get("RVC_TIMBRE_STAT", "")
+            if _tc_stat_path and os.path.isfile(_tc_stat_path):
+                try:
+                    import librosa as _lr_tc
+                    import soundfile as _sf_tc
+                    _y_tc, _sr_tc = _sf_tc.read(_tc_stat_path, dtype="float32", always_2d=False)
+                    if _y_tc.ndim > 1:
+                        _y_tc = _y_tc.mean(axis=-1)
+                    if _sr_tc != tgt_sr:
+                        _g_tc = math.gcd(int(_sr_tc), int(tgt_sr))
+                        _y_tc = _lr_tc.resample(_y_tc, orig_sr=int(_sr_tc), target_sr=int(tgt_sr))
+                    _n_fft = 1024
+                    _hop = 256
+                    _tgt_mag = np.abs(_lr_tc.stft(_y_tc, n_fft=_n_fft, hop_length=_hop))
+                    _tgt_log = np.log(_tgt_mag + 1e-7)
+                    _tgt_mean = _tgt_log.mean(axis=-1, keepdims=True)
+                    _tgt_std = _tgt_log.std(axis=-1, keepdims=True) + 1e-9
+                    _out_stft = _lr_tc.stft(audio_opt, n_fft=_n_fft, hop_length=_hop)
+                    _out_mag = np.abs(_out_stft)
+                    _out_log = np.log(_out_mag + 1e-7)
+                    _out_mean = _out_log.mean(axis=-1, keepdims=True)
+                    _out_std = _out_log.std(axis=-1, keepdims=True) + 1e-9
+                    _out_log_corr = (_out_log - _out_mean) / _out_std * _tgt_std + _tgt_mean
+                    _out_mag_corr = np.exp(_out_log_corr)
+                    _out_phase = np.angle(_out_stft)
+                    _stft_corr = _out_mag_corr * np.exp(1j * _out_phase)
+                    _audio_corr = _lr_tc.istft(_stft_corr, hop_length=_hop, length=len(audio_opt))
+                    _tc_alpha = float(_os_tc.environ.get("RVC_TIMBRE_ALPHA", "0.3"))
+                    audio_opt = ((1 - _tc_alpha) * audio_opt + _tc_alpha * _audio_corr).astype(np.float32)
+                except Exception:
+                    pass
         audio_opt = np.asarray(audio_opt, dtype=np.float32)
         audio_max = np.abs(audio_opt).max() / 0.99
         max_int16 = 32768.0
         if audio_max > 1:
             max_int16 /= audio_max
         audio_opt = (audio_opt * max_int16).astype(np.int16)
+        _prof_add("postprocess(rms+norm)", ttime() - _t_post)
+        _prof_add("pipeline", ttime() - _t_pipe)
         return tgt_sr, audio_opt
 
     # ------------------------------------------------------------------

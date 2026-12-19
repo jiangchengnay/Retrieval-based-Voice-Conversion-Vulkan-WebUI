@@ -244,24 +244,104 @@ def _bwd_fullgpu() -> bool:
     return _os.environ.get("RVC_TRAIN_BR_BWD_FULLGPU", "0") == "1"
 
 
-def _bwd_gpu_matmul(go, a_snap, b_snap):
-    """FULLGPU：2D 无广播 matmul 反向录进链式 br，返回 (ga, gb) 两个
-    BatchTensor；条件不符返回 None（调用方走 numpy，数值不变）。
+def _bwd_gpu_matmul(go, a_snap, b_snap, trans_b=False):
+    """FULLGPU：matmul 反向录进链式 br，返回 (ga, gb) 两个 BatchTensor；
+    条件不符返回 None（调用方走 numpy，数值不变）。
 
-    out = a @ b（a [M,K]、b [K,N]、out [M,N]）。ga = go @ b^T → [M,K]＝
-    a.shape；gb = a^T @ go → [K,N]＝b.shape，形状精确匹配，下游
-    _reduce_to 同形直接透传，链不断。仅支持 2D（引擎 matmul 为 2D
-    kernel）；batched/广播 matmul 回退 numpy。
+    forward：out = a @ b_op，其中 b_op = b.T（trans_b=True）或 b（trans_b=False）。
+    设 a [..., P, K]、b_op [..., K, N]、out [..., P, N]。
+    - ga = go @ b_op^T → a.shape
+    - gb = a^T @ go → b_op.shape；trans_b 时逆转置映射回 b.shape
+
+    覆盖三类（引擎仅 2D matmul kernel，batch 由 Python 展开）：
+      1. 全 2D。
+      2. batched a + 2D 共享 b：ga 经 flatten(lead×P, K) 单次 matmul；gb 逐
+         leading-index matmul 累加（共享 b 的梯度 = 各 batch 之和）。
+      3. a/b 同 batch（逐 leading-index）：ga/gb 各逐 index matmul，用
+         copy_seg 拼回连续 [lead,*,*] buffer（引擎无 batched/offset 输出）。
     """
-    if not (isinstance(go, BatchTensor) and go.ndim == 2
-            and a_snap.ndim == 2 and b_snap.ndim == 2):
+    if not isinstance(go, BatchTensor):
         return None
-    if go.shape[-1] != b_snap.shape[-1] or go.shape[0] != a_snap.shape[0]:
-        return None  # 广播/形状不匹配 → numpy
+    a_snap = np.asarray(a_snap)
+    b_snap = np.asarray(b_snap)
+    b_op = np.swapaxes(b_snap, -1, -2) if trans_b else b_snap
     br = _chain_br()
-    bT = np.swapaxes(b_snap, -1, -2)
-    aT = np.swapaxes(a_snap, -1, -2)
-    return br.matmul(go, bT), br.matmul(aT, go)
+
+    # ---- 情形 1：全 2D ----
+    if go.ndim == 2 and a_snap.ndim == 2 and b_snap.ndim == 2:
+        if (b_op.ndim != 2 or go.shape[0] != a_snap.shape[0]
+                or go.shape[-1] != b_op.shape[-1]):
+            return None
+        bT = np.swapaxes(b_op, -1, -2)
+        aT = np.swapaxes(a_snap, -1, -2)
+        ga = br.matmul(go, bT)
+        gb_pre = br.matmul(aT, go)
+        if trans_b:
+            gb = br.transpose(gb_pre, gb_pre.shape[0], gb_pre.shape[1])
+        else:
+            gb = gb_pre
+        return ga, gb
+
+    if go.ndim < 3 or a_snap.ndim < 3:
+        return None
+    lead = tuple(int(s) for s in a_snap.shape[:-2])
+    P = int(a_snap.shape[-2])
+    K = int(a_snap.shape[-1])
+    if tuple(int(s) for s in go.shape[:-2]) != lead:
+        return None
+    N = int(go.shape[-1])
+    if int(go.shape[-2]) != P:
+        return None
+    nf = int(np.prod(lead)) if lead else 1
+    if nf <= 0 or P <= 0 or N <= 0 or K <= 0:
+        return None
+    a_flat = np.ascontiguousarray(a_snap).reshape((nf, P, K))
+
+    # ---- 情形 2：a batched + b 2D 共享 ----
+    if b_snap.ndim == 2 and b_op.ndim == 2:
+        if int(b_op.shape[0]) != K or int(b_op.shape[1]) != N:
+            return None
+        go_flat = go.reshape((nf * P, N))
+        ga_flat = br.matmul(go_flat, np.swapaxes(b_op, -1, -2))
+        ga = ga_flat.reshape(a_snap.shape)
+        acc = br.copy(np.zeros((K, N), np.float32))
+        for idx in range(nf):
+            go_bh = br.copy_off(go, P * N, idx * P * N, out_shape=(P, N))
+            gb_bh = br.matmul(np.ascontiguousarray(a_flat[idx].T), go_bh)
+            acc = br.add_inplace(acc, gb_bh)
+        gb = br.transpose(acc, K, N) if trans_b else acc
+        return ga, gb
+
+    # ---- 情形 3：a/b 同 batch（逐 index 组装连续 buffer）----
+    if tuple(int(s) for s in b_op.shape[:-2]) != lead:
+        return None
+    if int(b_op.shape[-2]) != K or int(b_op.shape[-1]) != N:
+        return None
+    b_flat = np.ascontiguousarray(b_op).reshape((nf, K, N))
+    ga_buf = br._alloc_output(nf * P * K)
+    gb_buf = br._alloc_output(nf * K * N)
+    for idx in range(nf):
+        go_bh = br.copy_off(go, P * N, idx * P * N, out_shape=(P, N))
+        ga_bh = br.matmul(go_bh, np.ascontiguousarray(b_flat[idx].T))
+        br._seg_record("rvc_batch_add_copy_seg", (ga_buf, ga_bh._buf),
+                       (P * K, idx * P * K, 0))
+        gb_bh = br.matmul(np.ascontiguousarray(a_flat[idx].T), go_bh)
+        br._seg_record("rvc_batch_add_copy_seg", (gb_buf, gb_bh._buf),
+                       (K * N, idx * K * N, 0))
+    ga = BatchTensor(br, ga_buf, a_snap.shape)
+    gb_op = BatchTensor(br, gb_buf, tuple(b_op.shape))
+    if trans_b:
+        # gb_op 是 b.T 的梯度 [lead,K,N] → 逆转置回 b [lead,N,K]
+        gb_buf2 = br._alloc_output(nf * K * N)
+        for idx in range(nf):
+            gb_i = br.copy_off(gb_op, K * N, idx * K * N, out_shape=(K, N))
+            gb_i_t = br.transpose(gb_i, K, N)
+            br._seg_record("rvc_batch_add_copy_seg", (gb_buf2, gb_i_t._buf),
+                           (K * N, idx * K * N, 0))
+        gb = BatchTensor(br, gb_buf2, b_snap.shape)
+    else:
+        gb = gb_op
+    return ga, gb
 
 
 def _bwd_gpu_mul(go, a_snap, b_snap):
@@ -368,8 +448,10 @@ class AutogradTape:
         xs = self._snap(x64)
         B, C, T = x64.shape
         O, Ci, K = w64.shape
-        # BUG-019：支持 b=None（与 conv1d 对称）。None 时用零 bias 前向。
-        b = np.asarray(b) if b is not None else np.zeros(O, dtype=np.float32)
+        # BUG-019：支持 b=None（与 conv1d 对称）。None 时用零 bias 前向（加 0
+        # 等价），bp 不返回 b 梯度；旧实现 b 为 None 时在 b[...] 切片处 TypeError。
+        _b_given = b is not None
+        b = np.asarray(b) if _b_given else np.zeros(O, dtype=np.float32)
         if O % groups != 0 or C % groups != 0:
             raise ValueError(f"conv1d_groups: O={O}, C={C}, groups={groups}")
         outs = []
@@ -662,26 +744,36 @@ class AutogradTape:
         ``wtag``：生成器权重 "g"（D 步后刷新，与判别器 "d" 组分离）。
         """
         x64 = _as_ref(x)
-        xs = self._snap(x64)
+        # T-H7：x 为 BatchTensor（dec GPU fwd 链）时保持原引用零拷贝；
+        # 否则按原语义 _snap 落 CPU 快照。
+        xs = x64 if isinstance(x64, BatchTensor) else self._snap(x64)
         w64 = np.asarray(w)
         b64 = np.asarray(b) if b is not None else None
         wv64 = _as_ref(w_v) if w_v is not None else None
         wg64 = _as_ref(w_g) if w_g is not None else None
 
-        def bp(go, _x=x64, _xs=xs, _w=w64, _b=b64, s=stride, p=padding,
-               d=dilation, _wv=wv64, _wg=wg64, _wt=wtag):
-            import os as _os  # noqa: PLC0415
-            from runtime import backend as _be  # noqa: PLC0415
+        # 阶段B（簿记清理）：env 查询从 bp 热路径提到 record（每层一次），
+        # 闭包捕获布尔；PROFILE 关闭时全程不取 perf_counter。
+        _use_gpu = os.environ.get("RVC_TRAIN_CONV1D_BWD_GPU", "1") == "1"
+        _br_bwd = os.environ.get("RVC_TRAIN_BR_BWD", "1") == "1"
+        _tm = None
+        if os.environ.get("RVC_TRAIN_BWD_PROFILE"):
             import time as _tm  # noqa: PLC0415
-            _t0 = _tm.perf_counter()  # TEMP-DBG
-            _t1 = _t0
+
+        def bp(go, _x=x64, _xs=xs, _w=w64, _b=b64, s=stride, p=padding,
+               d=dilation, _wv=wv64, _wg=wg64, _wt=wtag,
+               _gpu=_use_gpu, _brb=_br_bwd, _tmod=_tm):
+            from runtime import backend as _be  # noqa: PLC0415
+            _t0 = _t1 = None
+            if _tmod is not None:
+                _t0 = _tmod.perf_counter()
             try:
-                if _os.environ.get("RVC_TRAIN_CONV1D_BWD_GPU", "1") == "1":
+                if _gpu:
                     # T-H7 链式：go BatchTensor（GPU 链上）或 BR_BWD=1 时录进共享
                     # BatchRunner（x 为 BatchTensor 时零上传：im2col 直接用 GPU）。
-                    if isinstance(go, BatchTensor) or (
-                            _os.environ.get("RVC_TRAIN_BR_BWD", "1") == "1"):
-                        _t1 = _tm.perf_counter()  # TEMP-DBG
+                    if isinstance(go, BatchTensor) or _brb:
+                        if _tmod is not None:
+                            _t1 = _tmod.perf_counter()
                         if _wv is not None and _wg is not None:
                             from runtime import vulkan_ops as _vo  # noqa: PLC0415
                             _buf_w = _vo.wpers_get_wn(
@@ -692,20 +784,21 @@ class AutogradTape:
                             _xs, _w, go, stride=s, padding=p, dilation=d,
                             b=_b, br=_chain_br(), buf_w=_buf_w, wtag=_wt)
                     else:
-                        _t1 = _tm.perf_counter()  # TEMP-DBG
+                        if _tmod is not None:
+                            _t1 = _tmod.perf_counter()
                         gx, gw, gb = _be.conv1d_backward(
                             _xs, _w, go, stride=s, padding=p, dilation=d, b=_b)
                 else:
                     gx, gw, gb = nb.conv1d_backward(
                         _xs, _w, go, stride=s, padding=p, dilation=d, b=_b)
             finally:
-                if _os.environ.get("RVC_TRAIN_BWD_PROFILE"):  # TEMP-DBG
-                    _dt = (_tm.perf_counter() - _t0) * 1000.0
+                if _tmod is not None:
+                    _dt = (_tmod.perf_counter() - _t0) * 1000.0
                     if _dt > 25.0:
                         print(f"[BP-DBG] L553 x={np.shape(x64)} "
                               f"go_bt={isinstance(go, BatchTensor)} "
                               f"pre={(_t1-_t0)*1000:.1f}ms "
-                              f"call={(_tm.perf_counter()-_t1)*1000:.1f}ms "
+                              f"call={(_tmod.perf_counter()-_t1)*1000:.1f}ms "
                               f"total={_dt:.0f}ms", file=sys.stderr)
             res = [(_x, gx), (_w, gw)]
             if _b is not None:
@@ -902,8 +995,8 @@ class AutogradTape:
         bsnap = self._snap(b64)
 
         def bp(go, _a=a64, _b=b64, _as=asnap, _bs=bsnap, _tb=trans_b):
-            if _bwd_fullgpu() and not _tb:
-                _g = _bwd_gpu_matmul(go, _as, _bs)
+            if _bwd_fullgpu():
+                _g = _bwd_gpu_matmul(go, _as, _bs, _tb)
                 if _g is not None:
                     _ga, _gb = _g
                     return [(_a, _reduce_to(_ga, _a.shape)),
@@ -1027,6 +1120,116 @@ class AutogradTape:
 
         return self._push(bp, out)
 
+    def record_permute(self, out, x, axes):
+        """Record N-D permute (forward done by graph op49). bp same as tape.transpose."""
+        x64 = _as_ref(x)
+
+        def bp(go, _x=x64, ax=axes):
+            inv = np.argsort(np.array(ax))
+            g = go.transpose(inv)
+            # B>1 兼容：_build_enc 的 G_emb 段 graph 内以 [B,P,hid] 3D 语义算
+            # permute，但 tape 把 x0_bt 声明为 (B*P,hid) 2D。B=1 时 leading-1
+            # 广播侥幸兼容，B>1 时下游 leaky bp 广播失败（encp_b1_bug.md）。
+            # 元素数相同则 reshape 回声明形状（B=1 / _forward_np / _forward_br
+            # 均不触发，位级无影响）。
+            if (tuple(g.shape) != tuple(_x.shape)
+                    and int(np.prod(g.shape)) == int(np.prod(_x.shape))):
+                g = g.reshape(_x.shape)
+            return [(_x, g)]
+
+        return self._push(bp, out)
+
+    def record_reshape(self, out, x, shape):
+        """Record reshape view (forward done by graph buffer alias). bp same as tape.reshape."""
+        x64 = _as_ref(x)
+
+        def bp(go, _x=x64):
+            return [(_x, go.reshape(_x.shape))]
+
+        return self._push(bp, out)
+
+    def record_pad(self, out, x, pad_l, pad_r, axis=-1):
+        """Record constant pad (forward done by graph op52). bp same as tape.pad_const."""
+        x64 = _as_ref(x)
+        ax = axis if axis >= 0 else axis + x64.ndim
+
+        def bp(go, _x=x64, a=ax, l=pad_l, r=pad_r):
+            return [(_x, nb.pad_backward(go, l, r, a))]
+
+        return self._push(bp, out)
+
+    def record_slice(self, out, x, start, stop, axis=-1):
+        """Record slice (forward done by graph op53). bp same as tape.slice."""
+        x64 = _as_ref(x)
+        ax = axis if axis >= 0 else axis + x64.ndim
+
+        def bp(go, _x=x64, s=start, e=stop, a=ax):
+            return [(_x, nb.slice_backward(go, _x.shape, s, e, a))]
+
+        return self._push(bp, out)
+
+    # ---- C 路线 路B：enc_q/flow 整链单图 record-only 方法（forward 由 graph
+    # ---- op 完成；bp 语义同 tape 对应算子）。
+    def record_tanh(self, out, x):
+        """Record tanh（forward 由 graph op39 mode1 完成）。bp 用 out 值。"""
+        x64 = _as_ref(x)
+        o64 = _as_ref(out)
+
+        def bp(go, _x=x64, _o=o64):
+            return [(_x, nb.tanh_backward(np.asarray(_o), go))]
+
+        return self._push(bp, out)
+
+    def record_sigmoid(self, out, x):
+        """Record sigmoid（forward 由 graph op39 mode0 完成）。bp 用 out 值。"""
+        x64 = _as_ref(x)
+        o64 = _as_ref(out)
+
+        def bp(go, _x=x64, _o=o64):
+            return [(_x, nb.sigmoid_backward(np.asarray(_o), go))]
+
+        return self._push(bp, out)
+
+    def record_exp(self, out, x):
+        """Record exp（forward 由 graph op57 完成）。bp 用 out 值。"""
+        x64 = _as_ref(x)
+        o64 = _as_ref(out)
+
+        def bp(go, _x=x64, _o=o64):
+            return [(_x, nb.exp_backward(np.asarray(_o), go))]
+
+        return self._push(bp, out)
+
+    def record_concat(self, out, a, b, axis=1):
+        """Record concat（forward 由 graph op58 完成）。bp：按 axis 切分 go。"""
+        a64 = _as_ref(a)
+        b64 = _as_ref(b)
+        ax = axis
+        na = int(a64.shape[ax])
+
+        def bp(go, _a=a64, _b=b64, _ax=ax, _na=na):
+            g = np.asarray(go)
+            sl_a = [slice(None)] * g.ndim
+            sl_a[_ax] = slice(0, _na)
+            ga = g[tuple(sl_a)]
+            sl_b = [slice(None)] * g.ndim
+            sl_b[_ax] = slice(_na, g.shape[_ax])
+            gb = g[tuple(sl_b)]
+            return [(_a, _reduce_to(ga, _a.shape)),
+                    (_b, _reduce_to(gb, _b.shape))]
+
+        return self._push(bp, out)
+
+    def record_flip(self, out, x, axis=1):
+        """Record flip（forward 由 graph op59 完成）。bp：flip 回 go。"""
+        x64 = _as_ref(x)
+        ax = axis
+
+        def bp(go, _x=x64, _a=ax):
+            return [(_x, np.flip(np.asarray(go), axis=_a))]
+
+        return self._push(bp, out)
+
     def gelu(self, x):
         x64 = _as_ref(x)
 
@@ -1091,8 +1294,8 @@ class AutogradTape:
         out = np.matmul(a64, b_op)
 
         def bp(go, _a=a64, _b=b64, _tb=trans_b):
-            if _bwd_fullgpu() and not _tb:
-                _g = _bwd_gpu_matmul(go, np.asarray(_a), np.asarray(_b))
+            if _bwd_fullgpu():
+                _g = _bwd_gpu_matmul(go, np.asarray(_a), np.asarray(_b), _tb)
                 if _g is not None:
                     _ga, _gb = _g
                     return [(_a, _reduce_to(_ga, _a.shape)),
@@ -1345,6 +1548,10 @@ class AutogradTape:
         BUG-016：reflect 的反向**不是**去 pad 区裁剪（那是 constant pad 的反向）。
         reflect 把边界值翻转复制到 pad 区，故反向要把 pad 区梯度**散射累加**
         回被反射的源位置（每个源位置被引用多次，梯度需相加）。
+        旧实现复用 constant-pad 的裁剪，丢弃了整个 pad 区的梯度贡献。
+
+        反向实现（2026-10-13 优化）：主区切片搬运 + 左右 pad 区镜像切片累加，
+        全向量化（无 Python 循环、无 np.add.at——后者在 C=256 等大 shape 反而慢）。
         """
         x64 = _as_ref(x)
         ax = axis if axis >= 0 else axis + x64.ndim
@@ -1352,22 +1559,24 @@ class AutogradTape:
         shape[ax] = (pad_l, pad_r)
         out = np.pad(x64, shape, mode="reflect")
         L = x64.shape[ax]
-        Lout = out.shape[ax]
-        # 输出位置 j 对应"扩展坐标"(j - pad_l)，再按周期 2*(L-1) 反射回 [0,L-1]
-        idx = np.arange(Lout)
-        if L == 1:
-            src_idx = np.zeros(Lout, dtype=np.int64)
-        else:
-            period = 2 * (L - 1)
-            m = np.mod(idx - pad_l, period)
-            src_idx = np.where(m < L, m, period - m).astype(np.int64)
 
-        def bp(go, _x=x64, a=ax, _src=src_idx, _Lout=Lout):
+        def bp(go, _x=x64, a=ax, _pl=pad_l, _pr=pad_r, _L=L):
+            # reflect 反向 = 主区直接搬运 + 左右 pad 区镜像累加（全切片，
+            # 零 Python 循环、零 np.add.at）。数值与逐元素 scatter-add 逐位一致
+            # （_diag/_padreflect_slice2.py 11 组 shape ALL maxdiff=0）。
+            # 实测（_diag/_padreflect_perf.py）判别器 shape C=32,T=17280,pad=3：
+            # slice 3.27ms vs 逐元素循环 56.4ms（17×）vs np.add.at 24.7ms（7.5×）。
+            go_moved = np.moveaxis(np.asarray(go), a, 0)   # [Lout, ...]
             gx = np.zeros_like(_x)
-            go_moved = np.moveaxis(np.asarray(go), a, 0)
-            gx_moved = np.moveaxis(gx, a, 0)
-            for j in range(_Lout):
-                gx_moved[_src[j]] = gx_moved[_src[j]] + go_moved[j]
+            gx_moved = np.moveaxis(gx, a, 0)               # [L, ...]
+            # 主区：输出 [pl, pl+L) 直接对应源 [0, L)
+            gx_moved += go_moved[_pl:_pl + _L]
+            # 左 pad：输出 i (0..pl-1) 对应源 pl-i ⇒ gx[pl-i] += go[i]
+            if _pl > 0:
+                gx_moved[1:_pl + 1] += go_moved[0:_pl][::-1]
+            # 右 pad：输出 pl+L+j (j=0..pr-1) 对应源 L-2-j ⇒ gx[L-2-j] += go[pl+L+j]
+            if _pr > 0:
+                gx_moved[_L - 1 - _pr:_L - 1] += go_moved[_pl + _L:][:_pr][::-1]
             gx = np.moveaxis(gx_moved, 0, a)
             return [(_x, gx)]
 
@@ -1432,8 +1641,14 @@ class AutogradTape:
         return self._push(bp, x64.mean(axis=axis, keepdims=keepdims))
 
     # ------------------------------------------------------------- 反向
-    def backward(self, seeds=None):
-        """逆序 bp。seeds: {id(array): grad}；无 seeds 时对最后一个 op 用 1。"""
+    def backward(self, seeds=None, keep_ids=None):
+        """逆序 bp。seeds: {id(array): grad}；无 seeds 时对最后一个 op 用 1。
+
+        keep_ids（可选）：J18 批量下载只取这些 ref 的梯度（调用方传「真正会被
+        grad_of 消费的参数」id 集合）。其余 BatchTensor 梯度留在 GPU 上按需
+        ``grad_of`` 下载——省掉「算了没人要」的中间节点回读。
+        ``RVC_TRAIN_J18_PARAMS_ONLY=0`` 或 keep_ids=None 时行为与原来一致。
+        """
         if seeds:
             for k, v in seeds.items():
                 self.grads[k] = self.grads.get(k, 0.0) + _td(v)
@@ -1451,9 +1666,11 @@ class AutogradTape:
             try:
                 grads = bp(go)
             except Exception as exc:  # noqa: BLE001
+                _ln = getattr(getattr(bp, "__code__", None),
+                              "co_firstlineno", -1)
                 raise RuntimeError(
                     f"tape.backward op#{i}（out 形状 {np.asarray(out).shape}）"
-                    f"bp 失败: {exc}") from exc
+                    f"bp 失败（bp@{_ln}）: {exc}") from exc
             if _BDPROF:
                 try:
                     _shp = str(np.asarray(out).shape)
@@ -1486,10 +1703,23 @@ class AutogradTape:
                         # T-H7 链式：GPU 梯度直接存，供下一 bp 消费（gx 链）
                         self.grads[id(ref)] = g
                         continue
-                    # 共享 ref 已有梯度：下载合并（断链，罕见）
-                    g = _td(g.numpy())
+                    # 共享 ref 已有梯度：K-365 GPU out-of-place add 合并。
+                    # 2026-10-13 copy+add_inplace 曾改 loss（别名/生命周期）；
+                    # 此处 copy(prev)+add_inplace(新buf,g)，两输入均不原地覆写。
+                    if isinstance(prev, BatchTensor):
+                        try:
+                            _br = _chain_br()
+                            if (prev._runner is _br and g._runner is _br
+                                    and not _br._released):
+                                self.grads[id(ref)] = _br.add_inplace(_br.copy(prev), g)
+                                continue
+                        except Exception:
+                            pass
+                    g_np = _td(g.numpy())
                     if isinstance(prev, BatchTensor):
                         prev = _td(prev.numpy())
+                    self.grads[id(ref)] = prev + g_np
+                    continue
                 else:
                     g = _td(g)
                     if isinstance(prev, BatchTensor):
@@ -1520,6 +1750,8 @@ class AutogradTape:
         # 一次 fence 处理全部）。
         _bt_grads = [(id(ref), g) for ref, g in self.grads.items()
                      if isinstance(g, BatchTensor)]
+        if keep_ids is not None:
+            _bt_grads = [t for t in _bt_grads if t[0] in keep_ids]
         if _bt_grads:
             _ctx0 = _bt_grads[0][1]._runner._ctx
             _items = [(int(g._buf), g.shape) for _, g in _bt_grads]
@@ -1556,6 +1788,30 @@ class AutogradTape:
             # T-H7 链式：参数梯度留 GPU，取用时下载（backward 已 commit）
             g = _td(g.numpy())
         return np.asarray(g, dtype=np.asarray(arr).dtype)
+
+    def grad_of_many(self, items):
+        """K-360：批量下载多个参数梯度——一次 _batch_download 替代逐次 numpy()。
+        items: [(name, arr), ...]；返回 {name: grad_ndarray}（None 梯度跳过）。"""
+        bt_entries = []
+        out = {}
+        for name, arr in items:
+            g = self.grads.get(id(arr))
+            if g is None:
+                continue
+            if isinstance(g, BatchTensor):
+                bt_entries.append((name, arr, g))
+            else:
+                out[name] = np.asarray(g, dtype=np.asarray(arr).dtype)
+        if bt_entries:
+            ctx0 = bt_entries[0][2]._runner._ctx
+            dl_items = [(int(g._buf), g.shape) for _, _, g in bt_entries]
+            try:
+                arrs = ctx0._batch_download(dl_items)
+            except Exception:  # noqa: BLE001
+                arrs = [np.asarray(g) for _, _, g in bt_entries]
+            for (name, arr, _), a in zip(bt_entries, arrs):
+                out[name] = np.asarray(_td(a), dtype=np.asarray(arr).dtype)
+        return out
 
 
 # ---------------------------------------------------------------------------
@@ -1842,6 +2098,60 @@ def _deweight_any(w_v, w_g):
     if _DWN_CACHE_ON:
         _DWN_CACHE[k] = (res, _wv0, _wg0)
     return res
+
+
+def _conv1d_gw_host(x, go, w, stride=1, padding=0, dilation=1):
+    """conv1d 反向的 grad_w（host numpy，与 nn_backward 逐位一致）。
+
+    x [B,C,L]、go [B,O,oL]、w [O,C,K] → gw [O,C,K]。
+    逐 k 用 stride 映射 + einsum（与 record_conv_transpose1d.bp L928-937 同式）。
+    """
+    x = np.asarray(x, np.float32)
+    go = np.asarray(go, np.float32)
+    w = np.asarray(w, np.float32)
+    O, C, K = w.shape
+    B, _, L = x.shape
+    oL = go.shape[2]
+    gw = np.zeros((O, C, K), dtype=np.float32)
+    for kk in range(K):
+        pos = np.arange(L) * stride - padding + kk * dilation
+        valid = (pos >= 0) & (pos < oL)
+        if not valid.any():
+            continue
+        tv = np.nonzero(valid)[0]
+        g = go[:, :, pos[tv]]
+        # w 为 conv1d 布局 [O, C, K] → gw[o,c,kk] = Σ_{b,t} go[b,o,·]·x[b,c,·]
+        gw[:, :, kk] += np.einsum("bot,bct->oc", g, x[:, :, tv],
+                                  optimize=True)
+    return gw
+
+
+def _deweight_bp(gw, w_v, w_g, eps=1e-12):
+    """deweight_norm 反向（host numpy，与 tape.deweight_norm.bp 逐位一致）。
+
+    gw = dL/dW [O, cols]；返回 (gv=dL/dw_v, gg=dL/dw_g)。
+    n=||w_v||₂ 逐行；gv = (g/n)*gw - (g/n³)*w_v*<gw,w_v>；gg = <gw,w_v>/n。
+    """
+    # 与 tape.deweight_norm.bp 逐位一致：默认 f32（RVC_TRAIN_BWD_F64=1 时
+    # 用 f64 高精度——此时偏离基线，仅用于高精度训练）。
+    import os as _os4  # noqa: PLC0415
+    _dt = np.float64 if _os4.environ.get("RVC_TRAIN_BWD_F64", "0") == "1"         else _td_dtype()
+    v64 = np.asarray(w_v, dtype=_dt)
+    g64 = np.asarray(w_g, dtype=_dt)
+    go64 = np.asarray(gw, dtype=_dt)
+    n = np.linalg.norm(v64.reshape(v64.shape[0], -1), ord=2, axis=1)
+    n = np.maximum(n, eps)
+    g_sh = g64.reshape(-1, *([1] * (v64.ndim - 1)))
+    n_sh = n.reshape(-1, *([1] * (v64.ndim - 1)))
+    v_flat = v64.reshape(v64.shape[0], -1)
+    go_flat = go64.reshape(v64.shape[0], -1)
+    dot = np.einsum("ok,ok->o", go_flat, v_flat)
+    gv = g_sh / n_sh * go64
+    gv -= g_sh / (n_sh ** 3) * v64 * dot.reshape(
+        -1, *([1] * (v64.ndim - 1)))
+    gg = dot / n
+    gg = gg.reshape(np.shape(w_g)) if gg.shape != tuple(np.shape(w_g)) else gg
+    return gv, gg
 
 
 def _deweight_dict(w_in: dict) -> dict:
@@ -2215,56 +2525,136 @@ class PosteriorEncoder:
             np.broadcast_to(xmask32, (B, hid, F)).astype(np.float32))
         xmask_full2 = np.ascontiguousarray(
             np.broadcast_to(xmask32, (B, 2 * hid, F)).astype(np.float32))
-        k_pre = int(self.pre_w.shape[2])
-        pad_pre = (k_pre - 1) // 2
-        k_proj = int(self.proj_w.shape[2])
-        pad_proj = (k_proj - 1) // 2
         # -- 权重/常量槽每步覆写 --
         gr.set_input(np.asarray(self.pre_w, np.float32), eg.wslots["pre_w"])
         gr.set_input(np.asarray(self.pre_b, np.float32), eg.wslots["pre_b"])
         gr.set_input(np.asarray(self.proj_w, np.float32), eg.wslots["proj_w"])
         gr.set_input(np.asarray(self.proj_b, np.float32), eg.wslots["proj_b"])
         gr.set_input(xmask_full2, eg.slots["xmask"])
+        gr.set_input(xmask32, eg.slots["xmask1"])
         if g is not None:
             cw = (tape.deweight_norm(self.wn.cond_w, self.wn.cond_g)
                   if self.wn.cond_g is not None else self.wn.cond_w)
             gr.set_input(np.asarray(cw, np.float32), eg.wslots["cond_w"])
             gr.set_input(np.asarray(self.wn.cond_b, np.float32),
                          eg.wslots["cond_b"])
-        # -- pre --
+        for i in range(self.wn.n_layers):
+            wv, wg = self.wn.in_w[i], self.wn.in_g[i]
+            w = tape.deweight_norm(wv, wg) if wg is not None else wv
+            gr.set_input(np.asarray(w, np.float32), eg.wslots[f"in.{i}.w"])
+            gr.set_input(np.asarray(self.wn.in_b[i], np.float32),
+                         eg.wslots[f"in.{i}.b"])
+            rv, rg = self.wn.rs_w[i], self.wn.rs_g[i]
+            rw = tape.deweight_norm(rv, rg) if rg is not None else rv
+            gr.set_input(np.asarray(rw, np.float32), eg.wslots[f"rs.{i}.w"])
+            gr.set_input(np.asarray(self.wn.rs_b[i], np.float32),
+                         eg.wslots[f"rs.{i}.b"])
+        if randn is None:
+            randn = np.random.randn(B, hid, F).astype(np.float32)
+        gr.set_input(randn, eg.slots["randn"])
         gr.set_input(x, eg.slots["x"])
-        gr.run(eg.ghs["pre"])
-        h0_bt = bt("h0")
-        h_bt = bt("h")
-        tape.record_conv1d(h0_bt, x, self.pre_w, self.pre_b, padding=pad_pre)
-        tape.record_mul(h_bt, h0_bt, xmask_full)
-        # -- cond + WN 链 --
         if g is not None:
             gr.set_input(g, eg.slots["g"])
-            gr.run(eg.ghs["cond"])
-            g_cond = bt("g_cond")
-            tape.record_conv1d(g_cond, g, cw, self.wn.cond_b, padding=0,
+        # -- 整链单图一次 run --
+        gr.run(eg.ghs["main"])
+        _ob_cache = {}
+
+        def ob(name):
+            o = _ob_cache.get(name)
+            if o is None:
+                o = BatchTensor(chain, *eg.outs[name])
+                _ob_cache[name] = o
+            return o
+
+        k_pre = int(self.pre_w.shape[2])
+        pad_pre = (k_pre - 1) // 2
+        k_proj = int(self.proj_w.shape[2])
+        pad_proj = (k_proj - 1) // 2
+        x_bt = ob("h0")
+        tape.record_conv1d(x_bt, x, self.pre_w, self.pre_b, padding=pad_pre)
+        h0_bt = ob("h0")
+        tape.record_mul(ob("h"), h0_bt, xmask_full)
+        if g is not None:
+            cw = (tape.deweight_norm(self.wn.cond_w, self.wn.cond_g)
+                  if self.wn.cond_g is not None else self.wn.cond_w)
+            tape.record_conv1d(ob("g_cond"), g, cw, self.wn.cond_b, padding=0,
                                w_v=self.wn.cond_w, w_g=self.wn.cond_g)
-        else:
-            g_cond = None
-        h_out = _wn_chain_fwd(tape, self.wn,
-                              _make_wn_conv_graph(tape, gr, eg, self.wn,
-                                                  "in.{}", "rs.{}"),
-                              h_bt, x_mask, g_cond)
-        # -- proj --
-        gr.set_input(h_out, eg.slots["h"])
-        gr.run(eg.ghs["proj"])
-        stats0_bt = bt("stats0")
-        stats_bt = bt("stats")
-        tape.record_conv1d(stats0_bt, h_out, self.proj_w, self.proj_b,
+        cur = ob("h")
+        out_acc = None
+        for i in range(self.wn.n_layers):
+            xin = ob(f"xin.{i}")
+            wv, wg = self.wn.in_w[i], self.wn.in_g[i]
+            w = tape.deweight_norm(wv, wg) if wg is not None else wv
+            _pw = (int(wv.shape[2]) - 1) // 2
+            tape.record_conv1d(xin, cur, w, self.wn.in_b[i], padding=_pw,
+                               w_v=wv, w_g=wg)
+            if g is not None:
+                gl = ob(f"gl.{i}")
+                _off = i * 2 * hid
+                tape.record_slice(gl, ob("g_cond"), _off, _off + 2 * hid, axis=1)
+                actsin = ob(f"actsin.{i}")
+                tape.record_add(actsin, xin, gl)
+            else:
+                actsin = xin
+            slt = ob(f"slt.{i}")
+            tape.record_slice(slt, actsin, 0, hid, axis=1)
+            sls = ob(f"sls.{i}")
+            tape.record_slice(sls, actsin, hid, 2 * hid, axis=1)
+            t = ob(f"tanh.{i}")
+            tape.record_tanh(t, slt)
+            s = ob(f"sig.{i}")
+            tape.record_sigmoid(s, sls)
+            acts = ob(f"acts.{i}")
+            tape.record_mul(acts, t, s)
+            rs = ob(f"rs.{i}")
+            rv, rg = self.wn.rs_w[i], self.wn.rs_g[i]
+            rw = tape.deweight_norm(rv, rg) if rg is not None else rv
+            _pr = (int(rv.shape[2]) - 1) // 2
+            tape.record_conv1d(rs, acts, rw, self.wn.rs_b[i], padding=_pr,
+                               w_v=rv, w_g=rg)
+            if i < self.wn.n_layers - 1:
+                res = ob(f"res.{i}")
+                tape.record_slice(res, rs, 0, hid, axis=1)
+                curadd = ob(f"curadd.{i}")
+                tape.record_add(curadd, cur, res)
+                cur_next = ob(f"cur.{i + 1}")
+                tape.record_mul(cur_next, curadd, x_mask)
+                skip = ob(f"skip.{i}")
+                tape.record_slice(skip, rs, hid, 2 * hid, axis=1)
+                if out_acc is None:
+                    out_acc = skip
+                else:
+                    oa = ob(f"outacc.{i}")
+                    tape.record_add(oa, out_acc, skip)
+                    out_acc = oa
+                cur = cur_next
+            else:
+                if out_acc is None:
+                    out_acc = rs
+                else:
+                    oa = ob(f"outacc.{i}")
+                    tape.record_add(oa, out_acc, rs)
+                    out_acc = oa
+        outm = ob("out_m")
+        tape.record_mul(outm, out_acc, x_mask)
+        statsc = ob("statsc")
+        tape.record_conv1d(statsc, outm, self.proj_w, self.proj_b,
                            padding=pad_proj)
-        tape.record_mul(stats_bt, stats0_bt, xmask_full2)
-        m = tape.slice(stats_bt, 0, hid, axis=1)
-        logs = tape.slice(stats_bt, hid, 2 * hid, axis=1)
-        if randn is None:
-            randn = np.random.randn(*m.shape).astype(np.float32)
+        stats = ob("stats")
+        tape.record_mul(stats, statsc, xmask_full2)
+        m = ob("m")
+        tape.record_slice(m, stats, 0, hid, axis=1)
+        logs = ob("logs")
+        tape.record_slice(logs, stats, hid, 2 * hid, axis=1)
         tape.mark_const(randn)
-        z = tape.mul(tape.add(m, tape.mul(tape.exp(logs), randn)), x_mask)
+        exp_bt = ob("explogs")
+        tape.record_exp(exp_bt, logs)
+        mulr = ob("mulrandn")
+        tape.record_mul(mulr, exp_bt, randn)
+        addm = ob("addm")
+        tape.record_add(addm, m, mulr)
+        z = ob("z")
+        tape.record_mul(z, addm, x_mask)
         return z, m, logs
 
 
@@ -2400,7 +2790,7 @@ class TextEncoderTrain:
         x = tape.mul(x, x_mask)
         # T1：attn einsum → matmul（可回退：RVC_TRAIN_ATTN_MATMUL=0 用回 einsum）
         import os as _os_mm  # noqa: PLC0415
-        _mmq_on = _os_mm.environ.get("RVC_TRAIN_ATTN_MATMUL", "1") == "1"
+        _mmq_on = _os_mm.environ.get("RVC_TRAIN_ATTN_MATMUL", "1").strip() == "1"
         for i in range(self.n_layers):
             _B = x.shape[0]  # F1: batch>1 时 multi-head reshape 用 B
             q = tape.conv1d(x, w[f"enc_p.encoder.attn_layers.{i}.conv_q.weight"],
@@ -2421,8 +2811,13 @@ class TextEncoderTrain:
             emb_k = np.asarray(w[
                 f"enc_p.encoder.attn_layers.{i}.emb_rel_k"])
             used_k = _get_relative_embeddings_tape(tape, emb_k, P, window_size=10)
-            rel_logits = (tape.matmul(qs, used_k, trans_b=True) if _mmq_on
-                  else tape.einsum("bhqd,md->bhqm", qs, used_k))
+            if _mmq_on:
+                rel_logits = tape.matmul(qs, used_k, trans_b=True)
+            else:
+                # used_k 为 [1, M, kc]（3D，带 bp）；einsum 下标按 [M,kc] 书写，
+                # 须先 reshape 降维（reshape 带 bp，梯度回传 used_k）。
+                used_k2 = tape.reshape(used_k, (2 * P - 1, self.kc))
+                rel_logits = tape.einsum("bhqd,md->bhqm", qs, used_k2)
             scores = tape.add(scores, _rel_to_abs(tape, rel_logits, P))
             keep = tape.mul(scores, attn_mask)
             neg = tape.mul_const(np.ones_like(attn_mask) - attn_mask, -1e4)
@@ -2434,8 +2829,11 @@ class TextEncoderTrain:
                 f"enc_p.encoder.attn_layers.{i}.emb_rel_v"])
             used_v = _get_relative_embeddings_tape(tape, emb_v, P, window_size=10)
             rel_w = _abs_to_rel(tape, p_attn, P)
-            out = tape.add(out, (tape.matmul(rel_w, used_v) if _mmq_on
-                      else tape.einsum("bhqm,md->bhqd", rel_w, used_v)))
+            if _mmq_on:
+                out = tape.add(out, tape.matmul(rel_w, used_v))
+            else:
+                used_v2 = tape.reshape(used_v, (2 * P - 1, self.kc))
+                out = tape.add(out, tape.einsum("bhqm,md->bhqd", rel_w, used_v2))
             attn_out = tape.reshape(
                 tape.transpose(out, (0, 1, 3, 2)), (_B, hid, P))
             attn_out = tape.conv1d(
@@ -2476,12 +2874,30 @@ class TextEncoderTrain:
         分段 GPU 基准）；否则 numpy 基准（_forward_np）。
         """
         import os as _os_e  # noqa: PLC0415
-        _ge = _os_e.environ.get("RVC_TRAIN_GRAPH_ENC", "0")
-        if (_ge == "1" and _os_e.environ.get("RVC_TRAIN_ATTN_MATMUL", "1") == "1"):
+        _ge = _os_e.environ.get("RVC_TRAIN_GRAPH_ENC", "0").strip()
+        if (_ge == "1"
+                and _os_e.environ.get("RVC_TRAIN_ATTN_MATMUL", "1").strip() == "1"):
             return self._forward_graph(tape, phone, pitch, x_mask)
         if _ge == "0" and _os_e.environ.get("RVC_TRAIN_BR_FWD_ENC", "0") == "1":
             return self._forward_br(tape, phone, pitch, x_mask)
         return self._forward_np(tape, phone, pitch, x_mask)
+
+    def _enc_bwd_graph(self, B, P, phone_dim, fwd_graph):
+        """C 路线 路B 任务2：构建/缓存 enc_p 反向分段图（RVC_TRAIN_GRAPH_ENC_BWD）。
+
+        返回 (bwd_nodes, go_bufs, fm_bufs, out)。**当前仅静态构建**：因
+        _build_enc 前向图用共享层槽（每层覆写），静态反向图的逐层前向激活
+        引用不成立（见 GraphRunner._build_enc_bwd docstring 架构限制）。本
+        方法供接线层在解决槽共享（每层独立槽 / 逐层段图）后启用；现阶段
+        在 env 开启时构建图（走通接口、暴露结构问题），不替换 tape bp 路径。
+        """
+        import os as _os_g  # noqa: PLC0415
+        if _os_g.environ.get("RVC_TRAIN_GRAPH_ENC_BWD", "0").strip() != "1":
+            return None
+        if fwd_graph is None:
+            return None
+        gr = _graph_runner()
+        return gr._build_enc_bwd(self, self.cfg, B, P, phone_dim, fwd_graph)
 
     def _forward_br(self, tape, phone, pitch, x_mask):
         """T3-d：enc_p 前向 GPU 链式基准（链式共享 BatchRunner 分段录制）。
@@ -2573,11 +2989,11 @@ class TextEncoderTrain:
                    for h in range(H)] for b in range(B)]
             emb_k = np.asarray(w[wp + "emb_rel_k"])
             used_k = _get_relative_embeddings_tape(tape, emb_k, P, window_size=10)
-            used_kT = np.ascontiguousarray(np.asarray(used_k, np.float32).T)
+            used_kT = np.ascontiguousarray(np.asarray(used_k, np.float32)[0].T)
             emb_v = np.asarray(w[wp + "emb_rel_v"])
             used_v = np.ascontiguousarray(np.asarray(
                 _get_relative_embeddings_tape(tape, emb_v, P, window_size=10),
-                np.float32))
+                np.float32)[0])
             # -- S2：每 bh scores=qs×khT、rel=qs×used_kT --
             scs = [[None] * H for _ in range(B)]
             rls = [[None] * H for _ in range(B)]
@@ -2686,13 +3102,11 @@ class TextEncoderTrain:
         return m, logs
 
     def _forward_graph(self, tape, phone, pitch, x_mask):
-        """T3-d：enc_p 前向整链图化（EncGraph 分段图 + Python 衔接）。
+        """T3-d: enc_p forward with "one-graph-per-layer" (EncGraph 8 graphs).
 
-        段 = gr.run(dg.ghs[name])；record out 用 bt(name) 包装（BatchTensor
-        挂 _chain_br；同一 buffer 的多 out_entry 各建一次对象并复用——
-        J19：同 buffer 不同对象梯度 id 分离）。衔接与 forward_br 完全同构
-        （同 record 序列、同 numpy 预乘/预填）。权重/常量槽每步 set_input
-        覆写；sqrt_full 槽 build 预填。返回 (m, logs) [B, hid, P]。
+        Each layer is one graph (emb/l{i}/proj). Between layers only x (GPU
+        buffer) is passed. Python side only uploads weights/constants and
+        records tape ops for backward. Returns (m, logs) [B, hid, P].
         """
         from runtime.vulkan_ops import BatchTensor  # noqa: PLC0415
         gr = _graph_runner()
@@ -2704,36 +3118,40 @@ class TextEncoderTrain:
         kc = self.kc
         L = self.n_layers
         filt = int(cfg.filter)
+        M = 2 * P - 1
         inv_sqrt_kc = np.float32(1.0 / math.sqrt(self.kc))
-        xmask32 = np.asarray(x_mask, np.float32)
+        xmask32 = np.asarray(x_mask, np.float32)  # [1,1,P]
         mask_full = (xmask32.reshape(1, 1, P, 1)
                      * xmask32.reshape(1, 1, 1, P)).astype(np.float32)
         neg_full = ((1.0 - mask_full) * -1e4).astype(np.float32)
-        xmask_full = np.ascontiguousarray(
-            np.broadcast_to(xmask32, (B, hid, P)).astype(np.float32))
-        mask_arr = np.asarray(mask_full[0, 0], np.float32)
-        neg_arr = np.asarray(neg_full[0, 0], np.float32)
+        mask_arr = np.asarray(mask_full[0, 0], np.float32)  # [P,P]
+        neg_arr = np.asarray(neg_full[0, 0], np.float32)    # [P,P]
         sqrt_arr = np.full(B * P * hid, np.sqrt(np.float32(hid)),
                            np.float32).reshape(B * P, hid)
         phone2d = np.asarray(phone, np.float32).reshape(B * P, D)
         dg = gr.enc_graph(("enc", B, P),
                           lambda: gr._build_enc(self, cfg, B, P, D))
+        self._enc_bwd_graph(B, P, D, dg)
         chain = _chain_br()
 
         def bt(name):
             bid, shape = dg.outs[name]
             return BatchTensor(chain, bid, shape)
 
-        # 权重槽每步覆写（保证与当前权重一致）
-        gr.set_input(np.ascontiguousarray(
-                         np.asarray(self.emb_phone_w, np.float32).T),
+        def bt2(name, shape):
+            bid, _ = dg.outs[name]
+            return BatchTensor(chain, bid, shape)
+
+        # ---- per-step weight upload ----
+        import os as _os_g  # noqa: PLC0415
+        _encbwd = _os_g.environ.get(
+            "RVC_TRAIN_GRAPH_ENC_BWD", "0").strip() == "1"
+        _ukv_snap = [] if _encbwd else None
+        gr.set_input(np.ascontiguousarray(np.asarray(self.emb_phone_w, np.float32).T),
                      dg.wslots["emb_w"])
-        gr.set_input(np.asarray(self.emb_phone_b, np.float32),
-                     dg.wslots["emb_b"])
-        gr.set_input(np.asarray(w["enc_p.proj.weight"], np.float32),
-                     dg.wslots["proj_w"])
-        gr.set_input(np.asarray(w["enc_p.proj.bias"], np.float32),
-                     dg.wslots["proj_b"])
+        gr.set_input(np.asarray(self.emb_phone_b, np.float32), dg.wslots["emb_b"])
+        gr.set_input(np.asarray(w["enc_p.proj.weight"], np.float32), dg.wslots["proj_w"])
+        gr.set_input(np.asarray(w["enc_p.proj.bias"], np.float32), dg.wslots["proj_b"])
         for i in range(L):
             wp = f"enc_p.encoder.attn_layers.{i}."
             np1 = f"enc_p.encoder.norm_layers_1.{i}."
@@ -2755,11 +3173,29 @@ class TextEncoderTrain:
                              dg.wslots[f"l{i}.{sk}_g"])
                 gr.set_input(np.asarray(w[nb + "beta"], np.float32),
                              dg.wslots[f"l{i}.{sk}_b"])
-        # 常量槽每步覆写
-        gr.set_input(xmask_full, dg.slots["xmask"])
+            # relative position embeddings (tape-recorded + broadcast upload)
+            emb_k = np.asarray(w[wp + "emb_rel_k"])
+            used_k = _get_relative_embeddings_tape(tape, emb_k, P, window_size=10)
+            used_k_np = np.asarray(used_k, np.float32)  # [1,M,kc]
+            used_k_bcast = np.broadcast_to(used_k_np, (B, H, M, kc)).copy()
+            gr.set_input(np.ascontiguousarray(used_k_bcast),
+                         dg.slots[f"l{i}.used_k"])
+            emb_v = np.asarray(w[wp + "emb_rel_v"])
+            used_v = _get_relative_embeddings_tape(tape, emb_v, P, window_size=10)
+            used_vT_np = np.asarray(used_v, np.float32)[0].T  # [kc,M]
+            used_vT_bcast = np.broadcast_to(used_vT_np, (B, H, kc, M)).copy()
+            gr.set_input(np.ascontiguousarray(used_vT_bcast),
+                         dg.slots[f"l{i}.used_vT"])
+            if _encbwd:
+                _ukv_snap.append((used_k_np,
+                                  np.asarray(used_v, np.float32)))
+
+        # ---- constant slots ----
+        gr.set_input(xmask32, dg.slots["xmask"])
         gr.set_input(mask_arr, dg.slots["mask"])
         gr.set_input(neg_arr, dg.slots["neg"])
-        # -- G_emb：linear(matmul+bias) + add(pitch) + mul(√hid) + leaky --
+
+        # ---- G_emb ----
         gr.set_input(phone2d, dg.slots["phone"])
         if pitch is not None:
             pids = np.asarray(pitch).ravel()
@@ -2773,193 +3209,219 @@ class TextEncoderTrain:
         lin_a_bt = bt("lin_a")
         lin_mc_bt = bt("lin_mc")
         x0_bt = bt("x0")
+        x0p_bt = bt("x0_perm")
+        x0m_bt = bt("x0_m")
         tape.record_linear(lin_bt, phone2d, self.emb_phone_w, self.emb_phone_b)
         if pitch is not None:
-            lin_a_bt = bt("lin_a")
-            tape.record_embedding(lin_a_bt, pids, self.emb_pitch_w)
-            tape.record_add(lin_a_bt, lin_bt, pe)
+            # embedding 用独立 out 对象（防与 add 复用同 id 致链坍缩）
+            pe_bt = bt2("lin_a", (B * P, hid))
+            tape.record_embedding(pe_bt, pids, self.emb_pitch_w)
+            tape.record_add(lin_a_bt, lin_bt, pe_bt)
             mul_in = lin_a_bt
         else:
-            # no-pitch：无 add 记录，mul 直接挂 lin_bt，保链到 emb_phone 梯度
             mul_in = lin_bt
         tape.record_mul(lin_mc_bt, mul_in, sqrt_arr)
         tape.record_leaky_relu(x0_bt, lin_mc_bt, LRELU_SLOPE)
-        # -- 衔接：x0 → 层输入（×x_mask 一次，镜像 _forward_np）--
-        x0t = tape.transpose(tape.reshape(x0_bt, (B, P, hid)),
-                             (0, 2, 1))       # [B,hid,P]（bp 写 x0_bt）
-        x_cur = x0t * xmask_full
-        tape.record_mul(x_cur, x0t, xmask_full)
+        tape.record_permute(x0p_bt, x0_bt, (0, 2, 1))
+        tape.record_mul(x0m_bt, x0p_bt, xmask32)
+        x_cur = x0m_bt
+
+        # ---- per-layer graph ----
         for i in range(L):
             wp = f"enc_p.encoder.attn_layers.{i}."
             np1 = f"enc_p.encoder.norm_layers_1.{i}."
             np2 = f"enc_p.encoder.norm_layers_2.{i}."
             ffn = f"enc_p.encoder.ffn_layers.{i}."
-            # 每层相对位置嵌入 → 共享槽覆写
-            emb_k = np.asarray(w[wp + "emb_rel_k"])
-            used_k = _get_relative_embeddings_tape(tape, emb_k, P, window_size=10)
-            used_kT = np.ascontiguousarray(np.asarray(used_k, np.float32).T)
-            emb_v = np.asarray(w[wp + "emb_rel_v"])
-            used_v = np.ascontiguousarray(np.asarray(
-                _get_relative_embeddings_tape(tape, emb_v, P, window_size=10),
-                np.float32))
-            gr.set_input(used_kT, dg.slots["used_kT"])
-            gr.set_input(used_v, dg.slots["used_v"])
-            # -- G1：q/k/v 卷积 --
-            gr.set_input(x_cur, dg.slots["x"])
-            gr.run(dg.ghs[f"l{i}.g1"])
+            gr.run(dg.ghs[f"l{i}"])
             q_bt = bt(f"l{i}.q")
             k_bt = bt(f"l{i}.k")
             v_bt = bt(f"l{i}.v")
+            qp_bt = bt(f"l{i}.q_perm")
+            kp_bt = bt(f"l{i}.k_perm")
+            vp_bt = bt(f"l{i}.v_perm")
+            qs_bt = bt(f"l{i}.qs")
+            scores_bt = bt(f"l{i}.scores")
+            rel_bt = bt(f"l{i}.rel")
+            rp1_bt = bt(f"l{i}.rel_pad1")
+            rf1_bt = bt2(f"l{i}.rel_pad1", (B, H, P * (2 * P)))
+            rp2_bt = bt(f"l{i}.rel_pad2")
+            rf2_bt = bt2(f"l{i}.rel_pad2", (B, H, P + 1, 2 * P - 1))
+            sl1_bt = bt(f"l{i}.rel_sl1")
+            rel_abs_bt = bt(f"l{i}.rel_abs")
+            s_a_bt = bt(f"l{i}.s_a")
+            s_m_bt = bt(f"l{i}.s_m")
+            s_n_bt = bt(f"l{i}.s_n")
+            p_attn_bt = bt(f"l{i}.p_attn")
+            o1_bt = bt(f"l{i}.o1")
+            rw1_bt = bt(f"l{i}.rw_pad1")
+            rwf1_bt = bt2(f"l{i}.rw_pad1", (B, H, P * (2 * P - 1)))
+            rw2_bt = bt(f"l{i}.rw_pad2")
+            rwf2_bt = bt2(f"l{i}.rw_pad2", (B, H, P, 2 * P))
+            rel_w_bt = bt(f"l{i}.rel_w")
+            o2_bt = bt(f"l{i}.o2")
+            attn_out_bt = bt(f"l{i}.attn_out")
+            attn_in_bt = bt(f"l{i}.attn_in")
+            attn_o_bt = bt(f"l{i}.attn_o")
+            x1_bt = bt(f"l{i}.x1")
+            x1t_bt = bt(f"l{i}.in_xt")
+            xln_bt = bt(f"l{i}.xln")
+            xln_t_bt = bt(f"l{i}.in_x2")
+            y1_bt = bt(f"l{i}.y1")
+            y1r_bt = bt(f"l{i}.y1r")
+            y2_bt = bt(f"l{i}.y2")
+            x3_bt = bt(f"l{i}.x3")
+            x3t_bt = bt(f"l{i}.in_xt2")
+            xln2_bt = bt(f"l{i}.xln2")
+            x_out_bt = bt(f"l{i}.x_out")
+
             tape.record_conv1d(q_bt, x_cur, w[wp + "conv_q.weight"],
                                w[wp + "conv_q.bias"])
             tape.record_conv1d(k_bt, x_cur, w[wp + "conv_k.weight"],
                                w[wp + "conv_k.bias"])
             tape.record_conv1d(v_bt, x_cur, w[wp + "conv_v.weight"],
                                w[wp + "conv_v.bias"])
-            qg = _enc_bh_grid(tape, q_bt, B, H, kc, P)   # [kc,P] 网格
-            kg = _enc_bh_grid(tape, k_bt, B, H, kc, P)
-            vg = _enc_bh_grid(tape, v_bt, B, H, kc, P)
-            # qs = q^T 预乘 [P,kc]；khT = k 头 [kc,P]；vh = v^T [P,kc]
-            qs = [[tape.mul_const(tape.transpose(qg[b][h], (1, 0)),
-                                  inv_sqrt_kc)
-                   for h in range(H)] for b in range(B)]
-            khT = [[kg[b][h] for h in range(H)] for b in range(B)]
-            vh = [[tape.transpose(vg[b][h], (1, 0))
-                   for h in range(H)] for b in range(B)]
-            # -- G2：每 bh scores=qs×khT、rel=qs×used_kT --
-            for b0 in range(B):
-                for h0 in range(H):
-                    b = b0 * H + h0
-                    gr.set_input(np.ascontiguousarray(qs[b0][h0]),
-                                 dg.slots[f"qs.{i}.{b}"])
-                    gr.set_input(np.ascontiguousarray(khT[b0][h0]),
-                                 dg.slots[f"khT.{i}.{b}"])
-            gr.run(dg.ghs[f"l{i}.g2"])
-            scs = [[None] * H for _ in range(B)]
-            rls = [[None] * H for _ in range(B)]
-            for b0 in range(B):
-                for h0 in range(H):
-                    b = b0 * H + h0
-                    scs[b0][h0] = bt(f"l{i}.scores.{b}")
-                    rls[b0][h0] = bt(f"l{i}.rel.{b}")
-                    tape.record_matmul(scs[b0][h0], qs[b0][h0], khT[b0][h0])
-                    tape.record_matmul(rls[b0][h0], qs[b0][h0], used_kT)
-            # -- G3：每 bh add(rel_abs)+mul(mask)+add(neg)+softmax --
-            rel_abs_list = [[None] * H for _ in range(B)]
-            for b0 in range(B):
-                for h0 in range(H):
-                    b = b0 * H + h0
-                    rel_abs = _enc_rel_abs_bridge(tape, rls[b0][h0], P)
-                    rel_abs0 = tape.reshape(rel_abs, (P, P))   # [P,P]（bp 写回）
-                    rel_abs_list[b0][h0] = rel_abs0
-                    gr.set_input(np.ascontiguousarray(rel_abs0),
-                                 dg.slots[f"rel_abs.{i}.{b}"])
-            gr.run(dg.ghs[f"l{i}.g3"])
-            p_list = [[None] * H for _ in range(B)]
-            for b0 in range(B):
-                for h0 in range(H):
-                    b = b0 * H + h0
-                    s_a = bt(f"l{i}.s_a.{b}")
-                    s_m = bt(f"l{i}.s_m.{b}")
-                    s_n = bt(f"l{i}.s_n.{b}")
-                    p_list[b0][h0] = bt(f"l{i}.p_attn.{b}")
-                    tape.record_add(s_a, scs[b0][h0], rel_abs_list[b0][h0])
-                    tape.record_mul(s_m, s_a, mask_arr)
-                    tape.record_add(s_n, s_m, neg_arr)
-                    tape.record_softmax(p_list[b0][h0], s_n)
-            # -- G4：每 bh o1=p×vh、o2=rel_w×used_v、o=o1+o2 --
-            rel_w_list = [[None] * H for _ in range(B)]
-            p_sq_list = [[None] * H for _ in range(B)]
-            M = 2 * P - 1
-            for b0 in range(B):
-                for h0 in range(H):
-                    b = b0 * H + h0
-                    p_sq = tape.reshape(p_list[b0][h0], (P, P))  # [P,P]（bp 写 p_bt）
-                    p_sq_list[b0][h0] = p_sq
-                    rel_w = _enc_abs_rel_bridge(tape, p_list[b0][h0], P)
-                    rel_w0 = tape.reshape(rel_w, (P, M))         # [P,M]（bp 写回）
-                    rel_w_list[b0][h0] = rel_w0
-                    gr.set_input(np.ascontiguousarray(rel_w0),
-                                 dg.slots[f"rel_w.{i}.{b}"])
-                    gr.set_input(np.ascontiguousarray(vh[b0][h0]),
-                                 dg.slots[f"vh.{i}.{b}"])
-            gr.run(dg.ghs[f"l{i}.g4"])
-            o_bts = []
-            for b0 in range(B):
-                for h0 in range(H):
-                    b = b0 * H + h0
-                    o1b = bt(f"l{i}.o1.{b}")
-                    o2b = bt(f"l{i}.o2.{b}")
-                    ob = bt(f"l{i}.out.{b}")
-                    tape.record_matmul(o1b, p_sq_list[b0][h0], vh[b0][h0])
-                    tape.record_matmul(o2b, rel_w_list[b0][h0], used_v)
-                    tape.record_add(ob, o1b, o2b)
-                    o_bts.append(ob)
-            parts = [np.asarray(ob) for ob in o_bts]  # [P,kc] 下载对象
-            # -- G5a：attn_in 组装 → conv_o → x1 = x + attn_o --
-            attn_in = np.ascontiguousarray(
-                np.stack([p_.T for p_ in parts]).reshape(B, hid, P))
-            gr.set_input(attn_in, dg.slots["attn_in"])
-            gr.run(dg.ghs[f"l{i}.g5a"])
-            attn_o_bt = bt(f"l{i}.attn_o")
-            x1_bt = bt(f"l{i}.x1")
-            tape.record_conv1d(attn_o_bt, attn_in, w[wp + "conv_o.weight"],
+            # q/k/v 卷积 out 为 3D [B,hid,P]；分头 permute 是 4D
+            # [B,H,kc,P]->[B,H,P,kc]：先 reshape 到 4D 再 permute（否则
+            # bp 用 4D go 赋给 3D out，conv bp 收到 4D 梯度而崩）。
+            # per-layer relative embeddings（record 时点按层重算——权重上传
+            # 循环结束后 used_k/used_v 只剩最后一层值，此处须独立取本层）
+            emb_k_i = np.asarray(w[wp + "emb_rel_k"])
+            used_k_i = _get_relative_embeddings_tape(tape, emb_k_i, P, window_size=10)
+            emb_v_i = np.asarray(w[wp + "emb_rel_v"])
+            used_v_i = _get_relative_embeddings_tape(tape, emb_v_i, P, window_size=10)
+            q4_bt = bt2(f"l{i}.q", (B, H, kc, P))
+            k4_bt = bt2(f"l{i}.k", (B, H, kc, P))
+            v4_bt = bt2(f"l{i}.v", (B, H, kc, P))
+            tape.record_reshape(q4_bt, q_bt, (B, H, kc, P))
+            tape.record_reshape(k4_bt, k_bt, (B, H, kc, P))
+            tape.record_reshape(v4_bt, v_bt, (B, H, kc, P))
+            tape.record_permute(qp_bt, q4_bt, (0, 1, 3, 2))
+            tape.record_permute(kp_bt, k4_bt, (0, 1, 3, 2))
+            tape.record_permute(vp_bt, v4_bt, (0, 1, 3, 2))
+            tape.record_mul_const(qs_bt, qp_bt, inv_sqrt_kc)
+            if _encbwd:
+                # RVC_TRAIN_GRAPH_ENC_BWD=1：attention 段整段替换为单个
+                # numpy 12 步反向（_enc_p_attn_bwd.attn_bwd_12_steps，
+                # gradcheck 全 PASS：g_q/g_k/g_v/g_used_k/g_used_v rel<3e-7）。
+                # 保留 qs 的 mul_const 和下游 attn_in4/attn_in 的
+                # permute/reshape（形状变换，numpy 逆很快）；跳过中间 20
+                # 个逐 op 的 tape bp 注册（scores/rel/softmax/o1/o2），
+                # 用 1 个 bp 在 attn_out_bt 上一次性回传 5 个梯度。
+                from runtime.models._enc_p_attn_bwd import (
+                    attn_bwd_12_steps as _attn_bwd_12_steps)
+                _fwd_attn = {
+                    "p_attn": np.asarray(p_attn_bt, np.float32),
+                    "rel_w": np.asarray(rel_w_bt, np.float32),
+                    "vp": np.asarray(vp_bt, np.float32),
+                    "kp": np.asarray(kp_bt, np.float32),
+                    "qs": np.asarray(qs_bt, np.float32),
+                    "used_k": _ukv_snap[i][0],
+                    "used_v": _ukv_snap[i][1],
+                }
+                _ab_args = (qs_bt, kp_bt, vp_bt, used_k_i, used_v_i,
+                            B, H, kc, P, hid, mask_arr, inv_sqrt_kc)
+
+                def _attn_bp(go, _f=_fwd_attn, _a=_ab_args):
+                    (_qs, _kp, _vp, _uk, _uv,
+                     _B, _H, _kc, _P, _hid, _mask, _isc) = _a
+                    _go = (np.asarray(go, np.float32)
+                           if isinstance(go, BatchTensor) else go)
+                    # attn_out 梯度 [B,H,P,kc] → attn_in 梯度 [B,hid,P]
+                    # （step0 的逆：reshape(permute) 的转置组合）
+                    _g_in = np.ascontiguousarray(
+                        _go.transpose(0, 1, 3, 2).reshape(_B, _hid, _P),
+                        dtype=np.float32)
+                    _g12 = _attn_bwd_12_steps(
+                        _f, _g_in, _B, _H, _kc, _P, _hid, _mask, _isc)
+                    # g_q 是 q [B,hid,P] 的梯度；qs_bt 是 qp_bt*inv_sqrt_kc，
+                    # 对应 12 步内部 step10 的 g_qp 再除 inv_sqrt_kc（2 的
+                    # 幂，精确）。kp/vp 直接 unhead 逆重排即可。
+                    _g_qs = np.ascontiguousarray(
+                        _g12["g_q"].reshape(_B, _H, _kc, _P)
+                        .transpose(0, 1, 3, 2) / np.float32(_isc),
+                        dtype=np.float32)
+                    _g_kp = np.ascontiguousarray(
+                        _g12["g_k"].reshape(_B, _H, _kc, _P)
+                        .transpose(0, 1, 3, 2), dtype=np.float32)
+                    _g_vp = np.ascontiguousarray(
+                        _g12["g_v"].reshape(_B, _H, _kc, _P)
+                        .transpose(0, 1, 3, 2), dtype=np.float32)
+                    return [
+                        (_qs, _g_qs), (_kp, _g_kp), (_vp, _g_vp),
+                        (_uk, _g12["g_used_k"]),
+                        (_uv, _g12["g_used_v"]),
+                    ]
+                tape._push(_attn_bp, attn_out_bt)
+            else:
+                tape.record_matmul(scores_bt, qs_bt, kp_bt, trans_b=True)
+                tape.record_matmul(rel_bt, qs_bt, used_k_i, trans_b=True)
+                # rel -> rel_abs (pad/reshape/slice chain)
+                tape.record_pad(rp1_bt, rel_bt, 0, 1, axis=-1)
+                tape.record_reshape(rf1_bt, rp1_bt, (B, H, P * (2 * P)))
+                tape.record_pad(rp2_bt, rf1_bt, 0, P - 1, axis=-1)
+                tape.record_reshape(rf2_bt, rp2_bt, (B, H, P + 1, 2 * P - 1))
+                tape.record_slice(sl1_bt, rf2_bt, 0, P, axis=2)
+                tape.record_slice(rel_abs_bt, sl1_bt, P - 1, 2 * P - 1,
+                                  axis=-1)
+                # attention softmax chain（独立 out，防 id 链坍缩）
+                tape.record_add(s_a_bt, scores_bt, rel_abs_bt)
+                tape.record_mul(s_m_bt, s_a_bt, mask_arr)
+                tape.record_add(s_n_bt, s_m_bt, neg_arr)
+                tape.record_softmax(p_attn_bt, s_n_bt)
+                # o1 = p_attn @ vh
+                tape.record_matmul(o1_bt, p_attn_bt, vp_bt)
+                # p_attn -> rel_w (pad/reshape/slice chain)
+                tape.record_pad(rw1_bt, p_attn_bt, 0, P - 1, axis=-1)
+                tape.record_reshape(rwf1_bt, rw1_bt, (B, H, P * (2 * P - 1)))
+                tape.record_pad(rw2_bt, rwf1_bt, P, 0, axis=-1)
+                tape.record_reshape(rwf2_bt, rw2_bt, (B, H, P, 2 * P))
+                tape.record_slice(rel_w_bt, rwf2_bt, 1, 2 * P, axis=-1)
+                # o2 = rel_w @ used_v
+                tape.record_matmul(o2_bt, rel_w_bt, used_v_i)
+                tape.record_add(attn_out_bt, o1_bt, o2_bt)
+            # attn_in = permute(o1)  (view [B,hid,P]); conv_o; x1 = x + attn_o
+            # 先 4D permute（[B,H,P,kc]->[B,H,kc,P]）再 reshape 到 3D
+            # [B,hid,P]：op49 是同 ndim 重排，bp 需 4D go（原直接对 3D out
+            # 用 4 长 perm 会崩）。
+            attn_in4_bt = bt2(f"l{i}.attn_in", (B, H, kc, P))
+            tape.record_permute(attn_in4_bt, attn_out_bt, (0, 1, 3, 2))
+            tape.record_reshape(attn_in_bt, attn_in4_bt, (B, hid, P))
+            tape.record_conv1d(attn_o_bt, attn_in_bt, w[wp + "conv_o.weight"],
                                w[wp + "conv_o.bias"])
-            for idx in range(B * H):
-                tape.record_identity(parts[idx], o_bts[idx])
-            tape.record_split_gather(attn_in, parts, (kc, P))
             tape.record_add(x1_bt, x_cur, attn_o_bt)
-            # -- G5b：layer_norm1（x1t → xln）--
-            x1t = tape.transpose(x1_bt, (0, 2, 1))   # [B,P,hid]（bp 写 x1_bt）
-            gr.set_input(x1t, dg.slots["in_xt"])
-            gr.run(dg.ghs[f"l{i}.g5b"])
-            xln_bt = bt(f"l{i}.xln")
-            tape.record_layer_norm(xln_bt, x1t, w[np1 + "gamma"],
+            # ln1
+            tape.record_permute(x1t_bt, x1_bt, (0, 2, 1))
+            tape.record_layer_norm(xln_bt, x1t_bt, w[np1 + "gamma"],
                                    w[np1 + "beta"])
-            # -- G5c：conv_1(pad1)+relu+conv_2(pad1)+add --
-            x2 = tape.transpose(xln_bt, (0, 2, 1))   # [B,hid,P]（bp 写 xln_bt）
-            gr.set_input(x2, dg.slots["in_x2"])
-            gr.run(dg.ghs[f"l{i}.g5c"])
-            y1_bt = bt(f"l{i}.y1")
-            y1r_bt = bt(f"l{i}.y1r")
-            y2_bt = bt(f"l{i}.y2")
-            x3_bt = bt(f"l{i}.x3")
-            tape.record_conv1d(y1_bt, x2, w[ffn + "conv_1.weight"],
+            tape.record_permute(xln_t_bt, xln_bt, (0, 2, 1))
+            # FFN
+            tape.record_conv1d(y1_bt, xln_t_bt, w[ffn + "conv_1.weight"],
                                w[ffn + "conv_1.bias"], padding=1)
             tape.record_relu(y1r_bt, y1_bt)
             tape.record_conv1d(y2_bt, y1r_bt, w[ffn + "conv_2.weight"],
                                w[ffn + "conv_2.bias"], padding=1)
-            tape.record_add(x3_bt, x2, y2_bt)
-            # -- G5d：layer_norm2（x3t → xln2）--
-            x3t = tape.transpose(x3_bt, (0, 2, 1))   # [B,P,hid]（bp 写 x3_bt）
-            gr.set_input(x3t, dg.slots["in_xt2"])
-            gr.run(dg.ghs[f"l{i}.g5d"])
-            xln2_bt = bt(f"l{i}.xln2")
-            tape.record_layer_norm(xln2_bt, x3t, w[np2 + "gamma"],
+            tape.record_add(x3_bt, xln_t_bt, y2_bt)
+            # ln2
+            tape.record_permute(x3t_bt, x3_bt, (0, 2, 1))
+            tape.record_layer_norm(xln2_bt, x3t_bt, w[np2 + "gamma"],
                                    w[np2 + "beta"])
-            # -- 跨层衔接：层间不 mask（镜像 _forward_np），xln2t → x --
-            xln2t = tape.transpose(xln2_bt, (0, 2, 1))  # [B,hid,P]（bp 写 xln2_bt）
-            x_cur = xln2t
-        # -- 收尾：×x_mask → proj conv → ×x_mask → m/logs（最后入列）--
-        x_m2 = xln2t * xmask_full
-        tape.record_mul(x_m2, xln2t, xmask_full)
-        gr.set_input(x_m2, dg.slots["x"])
+            tape.record_permute(x_out_bt, xln2_bt, (0, 2, 1))
+            x_cur = x_out_bt
+
+        # ---- G_proj ----
         gr.run(dg.ghs["proj"])
+        x_proj_m_bt = bt("x_proj_m")
         stats_bt = bt("stats")
-        tape.record_conv1d(stats_bt, x_m2, w["enc_p.proj.weight"],
+        stats_m_bt = bt("stats_m")
+        m_bt = bt("m")
+        logs_bt = bt("logs")
+        tape.record_mul(x_proj_m_bt, x_cur, xmask32)
+        tape.record_conv1d(stats_bt, x_proj_m_bt, w["enc_p.proj.weight"],
                            w["enc_p.proj.bias"])
-        stats_np = np.asarray(stats_bt)  # [B,2hid,P]
-        tape.record_identity(stats_np, stats_bt)
-        stats = stats_np * xmask32
-        tape.record_mul(stats, stats_np, xmask32)
-        m = tape.slice(stats, 0, hid, axis=1)
-        logs = tape.slice(stats, hid, 2 * hid, axis=1)
-        return m, logs
-
-
-# ---------------------------------------------------------------------------
-# Flow 正变换
-# ---------------------------------------------------------------------------
+        tape.record_mul(stats_m_bt, stats_bt, xmask32)
+        tape.record_slice(m_bt, stats_m_bt, 0, hid, axis=1)
+        tape.record_slice(logs_bt, stats_m_bt, hid, 2 * hid, axis=1)
+        return m_bt, logs_bt
 class ResidualCouplingLayerTrain:
     def __init__(self, w: dict, cfg: VitsConfig, idx: int):
         base = f"flow.flows.{idx}"
@@ -3167,15 +3629,151 @@ class ResidualCouplingBlockTrain:
         return x
 
     def _forward_graph(self, tape, x, x_mask, g):
-        """T4-1：flow 前向图化（EncGraph 分段图集，4 层共享 gr/eg）。"""
+        """C 路线 路B：flow 整链单图（_build_flow "main"）。"""
+        from runtime.vulkan_ops import BatchTensor  # noqa: PLC0415
         gr = _graph_runner()
+        chain = _chain_br()
         B, _C, F = x.shape
         eg = gr.flow_graph(("flow", B, F),
                            lambda: gr._build_flow(self, B, F))
-        for layer in self.layers:
-            x = layer._forward_graph(tape, x, x_mask, g, gr, eg)
-            x = tape.flip(x, axis=1)
-        return x
+        xmask32 = np.asarray(x_mask, np.float32)
+        xmask1 = np.ascontiguousarray(
+            np.broadcast_to(xmask32, (B, 1, F)).astype(np.float32))
+        gr.set_input(xmask1, eg.slots["xmask1"])
+        gr.set_input(x, eg.slots["x_in"])
+        if g is not None:
+            gr.set_input(g, eg.slots["g"])
+        for j, layer in enumerate(self.layers):
+            idx = j * 2
+            wn = layer.wn
+            gr.set_input(np.asarray(layer.pre_w, np.float32),
+                         eg.wslots[f"l{idx}.pre_w"])
+            gr.set_input(np.asarray(layer.pre_b, np.float32),
+                         eg.wslots[f"l{idx}.pre_b"])
+            gr.set_input(np.asarray(layer.post_w, np.float32),
+                         eg.wslots[f"l{idx}.post_w"])
+            gr.set_input(np.asarray(layer.post_b, np.float32),
+                         eg.wslots[f"l{idx}.post_b"])
+            if g is not None:
+                cw = (tape.deweight_norm(wn.cond_w, wn.cond_g)
+                      if wn.cond_g is not None else wn.cond_w)
+                gr.set_input(np.asarray(cw, np.float32),
+                             eg.wslots[f"l{idx}.cond_w"])
+                gr.set_input(np.asarray(wn.cond_b, np.float32),
+                             eg.wslots[f"l{idx}.cond_b"])
+            for i in range(wn.n_layers):
+                wv, wg = wn.in_w[i], wn.in_g[i]
+                w = tape.deweight_norm(wv, wg) if wg is not None else wv
+                gr.set_input(np.asarray(w, np.float32),
+                             eg.wslots[f"l{idx}.in.{i}.w"])
+                gr.set_input(np.asarray(wn.in_b[i], np.float32),
+                             eg.wslots[f"l{idx}.in.{i}.b"])
+                rv, rg = wn.rs_w[i], wn.rs_g[i]
+                rw = tape.deweight_norm(rv, rg) if rg is not None else rv
+                gr.set_input(np.asarray(rw, np.float32),
+                             eg.wslots[f"l{idx}.rs.{i}.w"])
+                gr.set_input(np.asarray(wn.rs_b[i], np.float32),
+                             eg.wslots[f"l{idx}.rs.{i}.b"])
+        gr.run(eg.ghs["main"])
+        _ob_cache = {}
+
+        def ob(name):
+            o = _ob_cache.get(name)
+            if o is None:
+                o = BatchTensor(chain, *eg.outs[name])
+                _ob_cache[name] = o
+            return o
+
+        cur = x
+        for j, layer in enumerate(self.layers):
+            idx = j * 2
+            wn = layer.wn
+            half = layer.half
+            # slice x0/x1 from 层输入 cur
+            x0_bt = ob(f"l{idx}.x0")
+            tape.record_slice(x0_bt, cur, 0, half, axis=1)
+            x1_bt = ob(f"l{idx}.x1")
+            tape.record_slice(x1_bt, cur, half, 2 * half, axis=1)
+            # pre conv + mask
+            _kpre = int(np.asarray(layer.pre_w).shape[2])
+            _padpre = (_kpre - 1) // 2
+            tape.record_conv1d(ob(f"l{idx}.h0"), x0_bt,
+                               layer.pre_w, layer.pre_b, padding=_padpre)
+            tape.record_mul(ob(f"l{idx}.h"), ob(f"l{idx}.h0"), xmask1)
+            if g is not None:
+                cw = (tape.deweight_norm(wn.cond_w, wn.cond_g)
+                      if wn.cond_g is not None else wn.cond_w)
+                tape.record_conv1d(ob(f"l{idx}.g_cond"), g, cw, wn.cond_b,
+                                   padding=0, w_v=wn.cond_w, w_g=wn.cond_g)
+            cur_bt = ob(f"l{idx}.h")
+            out_acc = None
+            for i in range(wn.n_layers):
+                xin = ob(f"l{idx}.xin.{i}")
+                wv, wg = wn.in_w[i], wn.in_g[i]
+                w = tape.deweight_norm(wv, wg) if wg is not None else wv
+                _pw = (int(wv.shape[2]) - 1) // 2
+                tape.record_conv1d(xin, cur_bt, w, wn.in_b[i], padding=_pw,
+                                   w_v=wv, w_g=wg)
+                if g is not None:
+                    actsin = ob(f"l{idx}.actsin.{i}")
+                    tape.record_add(actsin, xin, ob(f"l{idx}.gl.{i}"))
+                else:
+                    actsin = xin
+                slt = ob(f"l{idx}.slt.{i}")
+                tape.record_slice(slt, actsin, 0, wn.hidden, axis=1)
+                t = ob(f"l{idx}.tanh.{i}")
+                tape.record_tanh(t, slt)
+                sls = ob(f"l{idx}.sls.{i}")
+                tape.record_slice(sls, actsin, wn.hidden, 2 * wn.hidden, axis=1)
+                s = ob(f"l{idx}.sig.{i}")
+                tape.record_sigmoid(s, sls)
+                acts = ob(f"l{idx}.acts.{i}")
+                tape.record_mul(acts, t, s)
+                rs = ob(f"l{idx}.rs.{i}")
+                rv, rg = wn.rs_w[i], wn.rs_g[i]
+                rw = tape.deweight_norm(rv, rg) if rg is not None else rv
+                _pr = (int(rv.shape[2]) - 1) // 2
+                tape.record_conv1d(rs, acts, rw, wn.rs_b[i], padding=_pr,
+                                   w_v=rv, w_g=rg)
+                if i < wn.n_layers - 1:
+                    res_bt = ob(f"l{idx}.res.{i}")
+                    tape.record_slice(res_bt, rs, 0, wn.hidden, axis=1)
+                    curn = ob(f"l{idx}.cur.{i + 1}")
+                    tape.record_mul(curn, ob(f"l{idx}.curadd.{i}"), x_mask)
+                    tape.record_add(ob(f"l{idx}.curadd.{i}"), cur_bt, res_bt)
+                    skip = ob(f"l{idx}.skip.{i}")
+                    tape.record_slice(skip, rs, wn.hidden, 2 * wn.hidden, axis=1)
+                    if out_acc is None:
+                        out_acc = skip
+                    else:
+                        oa = ob(f"l{idx}.outacc.{i}")
+                        tape.record_add(oa, out_acc, skip)
+                        out_acc = oa
+                    cur_bt = curn
+                else:
+                    if out_acc is None:
+                        out_acc = rs
+                    else:
+                        oa = ob(f"l{idx}.outacc.{i}")
+                        tape.record_add(oa, out_acc, rs)
+                        out_acc = oa
+            hout = ob(f"l{idx}.hout")
+            tape.record_mul(hout, out_acc, x_mask)
+            _kpost = int(np.asarray(layer.post_w).shape[2])
+            _padpost = (_kpost - 1) // 2
+            tape.record_conv1d(ob(f"l{idx}.m0"), hout, layer.post_w,
+                               layer.post_b, padding=_padpost)
+            tape.record_mul(ob(f"l{idx}.m"), ob(f"l{idx}.m0"), xmask1)
+            x1a = ob(f"l{idx}.x1a")
+            tape.record_add(x1a, ob(f"l{idx}.m"), x1_bt)
+            x1n = ob(f"l{idx}.x1n")
+            tape.record_mul(x1n, x1a, x_mask)
+            xc = ob(f"l{idx}.xc")
+            tape.record_concat(xc, x0_bt, x1n, axis=1)
+            xf = ob(f"l{idx}.xf")
+            tape.record_flip(xf, xc, axis=1)
+            cur = xf
+        return cur
 
 
 # ---------------------------------------------------------------------------
@@ -3457,6 +4055,8 @@ class GeneratorNSFTrain:
         """
         from runtime.vulkan_ops import BatchTensor  # noqa: PLC0415
         import os as _os  # noqa: PLC0415
+        if _os.environ.get("RVC_TRAIN_GRAPH_DEC_BWD", "0") == "1":
+            return self._forward_graph_bwd(tape, z, g, har)
         gr = _graph_runner()
         z32 = np.asarray(z, np.float32)
         g32 = np.asarray(g, np.float32)
@@ -3614,6 +4214,299 @@ class GeneratorNSFTrain:
         y_pre = bt("y_pre")
         tape.record_conv1d(y_pre, xm_lr, self.conv_post_w, None, padding=3)
         return tape.tanh(y_pre)
+
+    def _forward_graph_bwd(self, tape, z, g, har):
+        """C 路线 P4：dec 前向图 + **反向整链图**（RVC_TRAIN_GRAPH_DEC_BWD=1）。
+
+        前向整链一次 graph run（同 forward_graph）。tape 侧按 fwd op 注册 bp：
+          - **conv/convT 的 gx（大张量）** → 从 bwd 图梯度槽查表（op2/op47/
+            op24/op25/op26，gx bit-exact）
+          - **权重 gw/gb + deweight(gv/gg)（小张量）** → host numpy（复用
+            _deweight_bp，与基线 record_* bp 逐位一致）
+          - leaky/add/copy/mul_const → 复用基线 record_* 语义（图槽查表）
+        conv_post(y_pre) 的 bp 触发整条 bwd 图一次 run（go=dL/dy_pre）。
+        """
+        from runtime.vulkan_ops import BatchTensor  # noqa: PLC0415
+        gr = _graph_runner()
+        z32 = np.asarray(z, np.float32)
+        g32 = np.asarray(g, np.float32)
+        har32 = np.asarray(har, np.float32)
+        B = int(z32.shape[0])
+        Tf = int(z32.shape[2])
+        har_L = int(har32.shape[2])
+        dg = gr.dec_graph(("dec", B, Tf), lambda: gr._build_dec(
+            self, self.cfg, B, Tf, har_L))
+        # -- 权重槽覆写 --
+        gr.set_input(np.asarray(self.conv_pre_w, np.float32),
+                     dg.wslots["pre_w"])
+        gr.set_input(np.asarray(self.conv_pre_b, np.float32),
+                     dg.wslots["pre_b"])
+        dwn = {}
+        for i in range(self.n_ups):
+            uw = self.ups_w[i]
+            if self.ups_g[i] is not None:
+                uw = tape.deweight_norm(uw, self.ups_g[i])
+            dwn[f"up.{i}"] = uw
+            gr.set_input(np.asarray(uw, np.float32), dg.wslots[f"up.{i}.w"])
+            gr.set_input(np.asarray(self.ups_b[i], np.float32),
+                         dg.wslots[f"up.{i}.b"])
+            gr.set_input(np.asarray(self.noise_w[i], np.float32),
+                         dg.wslots[f"ns.{i}.w"])
+            gr.set_input(np.asarray(self.noise_b[i], np.float32),
+                         dg.wslots[f"ns.{i}.b"])
+        for r in range(len(self.resblocks)):
+            rb = self.resblocks[r]
+            for j in range(3):
+                c1w = rb.c1_w[j]
+                if rb.c1_g[j] is not None:
+                    c1w = tape.deweight_norm(c1w, rb.c1_g[j])
+                dwn[f"rb.{r}.{j}.c1w"] = c1w
+                gr.set_input(np.asarray(c1w, np.float32),
+                             dg.wslots[f"rb.{r}.{j}.c1w"])
+                gr.set_input(np.asarray(rb.c1_b[j], np.float32),
+                             dg.wslots[f"rb.{r}.{j}.c1b"])
+                c2w = rb.c2_w[j]
+                if rb.c2_g[j] is not None:
+                    c2w = tape.deweight_norm(c2w, rb.c2_g[j])
+                dwn[f"rb.{r}.{j}.c2w"] = c2w
+                gr.set_input(np.asarray(c2w, np.float32),
+                             dg.wslots[f"rb.{r}.{j}.c2w"])
+                gr.set_input(np.asarray(rb.c2_b[j], np.float32),
+                             dg.wslots[f"rb.{r}.{j}.c2b"])
+        gr.set_input(np.asarray(self.conv_post_w, np.float32),
+                     dg.wslots["post_w"])
+        # -- 输入 --
+        gr.set_input(z32, dg.in_z)
+        gr.set_input(har32, dg.in_har)
+        br = _chain_br()
+        cond_t = br.conv1d(g32, np.asarray(self.cond_w, np.float32),
+                           np.asarray(self.cond_b, np.float32))
+        br.commit()
+        cond_full = np.ascontiguousarray(np.repeat(
+            np.asarray(cond_t.numpy()), Tf, axis=2))
+        gr.set_input(cond_full, dg.in_cond)
+        _commit_chain_br()
+        gr.run(dg.gh)
+        # -- bwd 图 --
+        go_buf, out = dg.ensure_bwd(self, self.cfg, B, Tf, har_L)
+        chain = _chain_br()
+        O = {}
+
+        def ob(nm):
+            if nm not in O:
+                O[nm] = BatchTensor(chain, dg.outs[nm][0], dg.outs[nm][1])
+            return O[nm]
+
+        def push(o, pairs):
+            _pairs = []
+            for (r, s) in pairs:
+                rsh = getattr(r, "shape", None)
+                if rsh is None:
+                    rsh = np.shape(r)
+                _pairs.append((r, s, tuple(rsh)))
+
+            def _bp(go, _p=_pairs, _c=chain):
+                return [(r, BatchTensor(_c, out[s], sh))
+                        for (r, s, sh) in _p]
+            tape._push(_bp, o)
+
+        W = self
+        # x0=conv1d(z)：gx→op24（bwd 图）；gw/gb→host；pre_b
+        _x0 = ob("x0")
+
+        def _conv_pre_bp(go, _c=chain, _o=out, _z=z,
+                         _w=W.conv_pre_w, _b=W.conv_pre_b):
+            return [(_z, BatchTensor(_c, _o["pre.gx"], np.shape(_z))),
+                    (_w, BatchTensor(_c, _o["pre.gw"], np.shape(_w))),
+                    (_b, BatchTensor(_c, _o["pre.gb"], np.shape(_b)))]
+        tape._push(_conv_pre_bp, _x0)
+        # cond_t=conv1d(g)
+        _ctb = cond_t
+
+        def _cond_bp(go, _c=chain, _o=out, _gg=g, _w=W.cond_w, _b=W.cond_b,
+                     _tf=Tf):
+            # 与基线 record_conv1d 的 cond bp 完全一致：go 先按 cond_t 形状
+            # 归约（广播逆），再走 _be.conv1d_backward（GPU op24/25/26）——
+            # 保证 g/gw/gb 逐位一致。
+            from runtime import backend as _be  # noqa: PLC0415
+            gfull = np.asarray(BatchTensor(_c, _o["g_cond_t"],
+                                           (go.shape[0], 512, _tf)), np.float32)
+            gct = np.ascontiguousarray(
+                gfull.sum(axis=2, keepdims=True).astype(np.float32))
+            gx_t, gw_t, gb_t = _be.conv1d_backward(
+                np.asarray(_gg, np.float32), np.asarray(_w, np.float32), gct,
+                stride=1, padding=0, dilation=1, b=np.asarray(_b, np.float32),
+                br=_c)
+            return [(_gg, gx_t), (_w, gw_t), (_b, gb_t)]
+        tape._push(_cond_bp, _ctb)
+        # x0a=add
+        push(ob("x0a"), [(_x0, "g_x0"), (cond_t, "g_cond_t")])
+        x_prev = ob("x0a")
+        dils = (1, 3, 5)
+        for i in range(self.n_ups):
+            uw = np.asarray(dwn[f"up.{i}"]); k = int(uw.shape[2])
+            co = int(uw.shape[1])
+            s = int(self.cfg.upsample_rates[i])
+            pad = (k - s) // 2
+            lx = ob(f"lx.{i}")
+            push(lx, [(x_prev, f"g_lx.{i}")])
+            lx_lr = ob(f"lx_lr.{i}")
+            push(lx_lr, [(lx, f"g_lx_lr.{i}")])
+            up = ob(f"up.{i}")
+
+            def _convT_bp(go, _c=chain, _o=out, _i=i, _lx=lx_lr,
+                          _uv=W.ups_w[i], _ug=W.ups_g[i], _ub=W.ups_b[i],
+                          _uw=uw, _s=s, _k=k, _B=B):
+                gon = np.asarray(go, np.float32)
+                x_np = np.asarray(_lx, np.float32)
+                Ci = _uw.shape[0]; Co = _uw.shape[1]; K = _uw.shape[2]
+                oL = gon.shape[2]; L_ = x_np.shape[2]
+                pd = (_k - _s) // 2
+                gw = np.zeros_like(_uw, dtype=np.float32)
+                # K-xxx：逐 tap 的 host einsum 换成统一 GEMM
+                # （[B*T,C]^T x [B*T,O]）。归约顺序不变 → 逐位一致
+                # （_diag convt_gw 探针 maxdiff 0），B=3 该段 2.35s → 1.21s。
+                # RVC_CONVT_GW_MATMUL=0 回退 einsum（A/B 用）。
+                _use_mm = os.environ.get("RVC_CONVT_GW_MATMUL", "0") == "1"
+                for kk in range(K):
+                    pos = np.arange(L_) * _s - pd + kk
+                    valid = (pos >= 0) & (pos < oL)
+                    if not valid.any():
+                        continue
+                    tv = np.nonzero(valid)[0]
+                    g = gon[:, :, pos[tv]]
+                    xg = x_np[:, :, tv]
+                    if _use_mm:
+                        g2 = np.ascontiguousarray(
+                            g.transpose(0, 2, 1)).reshape(-1, g.shape[1])
+                        x2 = np.ascontiguousarray(
+                            xg.transpose(0, 2, 1)).reshape(-1, xg.shape[1])
+                        gw[:, :, kk] += x2.T @ g2
+                    else:
+                        gw[:, :, kk] += np.einsum("bot,bct->co", g, xg,
+                                                  optimize=True)
+                gb = gon.sum(axis=(0, 2)).astype(np.float32)
+                res = [(_lx, BatchTensor(_c, _o[f"up.{_i}.gx"],
+                                         np.shape(_lx)))]
+                if _ug is not None:
+                    gv, gg = _deweight_bp(gw, _uv, _ug)
+                    res.append((_uv, gv))
+                    res.append((_ug, gg))
+                else:
+                    res.append((_uv, gw))
+                if _ub is not None:
+                    res.append((_ub, gb))
+                return res
+            tape._push(_convT_bp, up)
+            ns = ob(f"ns.{i}")
+
+            def _ns_bp(go, _c=chain, _o=out, _i=i, _har=har,
+                       _w=W.noise_w[i], _b=W.noise_b[i]):
+                gon = np.asarray(go, np.float32)
+                gb = gon.sum(axis=(0, 2)).astype(np.float32)
+                return [(_har, BatchTensor(_c, _o[f"ns.{_i}.gx"],
+                                           np.shape(_har))),
+                        (_w, BatchTensor(_c, _o[f"ns.{_i}.gw"],
+                                         np.shape(_w))),
+                        (_b, gb)]
+            tape._push(_ns_bp, ns)
+            up_a = ob(f"up_a.{i}")
+            push(up_a, [(up, f"g_up.{i}"), (ns, f"g_ns.{i}")])
+            x_base = up_a
+            rb_outs = []
+            for j in range(3):
+                r = i * 3 + j
+                rb = W.resblocks[r]
+                k_r = rb.k
+                cur0 = ob(f"rb.{r}.cur")
+                push(cur0, [(x_base, f"rb.{r}.0.in_grad")])
+                cur_ref = cur0
+                for jj in range(3):
+                    d = dils[jj]
+                    lx_j = ob(f"rb.{r}.lx.{jj}")
+                    push(lx_j, [(cur_ref, f"rb.{r}.{jj}.g_lx")])
+                    lx_j_lr = ob(f"rb.{r}.lx_lr.{jj}")
+                    push(lx_j_lr, [(lx_j, f"rb.{r}.{jj}.g_lx_lr")])
+                    c1 = ob(f"rb.{r}.c1.{jj}")
+
+                    def _c1_bp(go, _c=chain, _o=out, _r=r, _jj=jj, _x=lx_j_lr,
+                               _w=rb.c1_w[jj], _g=rb.c1_g[jj],
+                               _b=rb.c1_b[jj]):
+                        gw = np.asarray(BatchTensor(
+                            _c, _o[f"rb.{_r}.{_jj}.c1.gw"],
+                            np.shape(_w)), np.float32)
+                        gb = BatchTensor(_c, _o[f"rb.{_r}.{_jj}.c1.gb"],
+                                         np.shape(_b))
+                        res = [(_x, BatchTensor(_c, _o[f"rb.{_r}.{_jj}.c1.gx"],
+                                                np.shape(_x)))]
+                        if _g is not None:
+                            gv, gg = _deweight_bp(gw, _w, _g)
+                            res.append((_w, gv)); res.append((_g, gg))
+                        else:
+                            res.append((_w, gw))
+                        res.append((_b, gb))
+                        return res
+                    tape._push(_c1_bp, c1)
+                    snap = ob(f"rb.{r}.snap.{jj}")
+                    push(snap, [(c1, f"rb.{r}.{jj}.g_snap")])
+                    c1_lr = ob(f"rb.{r}.c1_lr.{jj}")
+                    push(c1_lr, [(snap, f"rb.{r}.{jj}.g_c1_lr")])
+                    c2 = ob(f"rb.{r}.c2.{jj}")
+
+                    def _c2_bp(go, _c=chain, _o=out, _r=r, _jj=jj, _x=c1_lr,
+                               _w=rb.c2_w[jj], _g=rb.c2_g[jj],
+                               _b=rb.c2_b[jj]):
+                        gon = np.asarray(go, np.float32)
+                        gw = np.asarray(BatchTensor(
+                            _c, _o[f"rb.{_r}.{_jj}.c2.gw"],
+                            np.shape(_w)), np.float32)
+                        gb = gon.sum(axis=(0, 2)).astype(np.float32)
+                        res = [(_x, BatchTensor(_c, _o[f"rb.{_r}.{_jj}.c2.gx"],
+                                                np.shape(_x)))]
+                        if _g is not None:
+                            gv, gg = _deweight_bp(gw, _w, _g)
+                            res.append((_w, gv)); res.append((_g, gg))
+                        else:
+                            res.append((_w, gw))
+                        res.append((_b, gb))
+                        return res
+                    tape._push(_c2_bp, c2)
+                    c2_a = ob(f"rb.{r}.c2_a.{jj}")
+                    push(c2_a, [(c2, f"rb.{r}.{jj}.g_c2"),
+                                (cur_ref, f"rb.{r}.{jj}.add_go")])
+                    cur_ref = c2_a
+                rb_outs.append(cur_ref)
+            t1 = ob(f"t1.{i}")
+            push(t1, [(rb_outs[0], f"g_t2a.{i}")])
+            t1a = ob(f"t1a.{i}")
+            push(t1a, [(t1, f"g_t2a.{i}"), (rb_outs[1], f"g_t2a.{i}")])
+            t2 = ob(f"t2.{i}")
+            push(t2, [(t1a, f"g_t2a.{i}")])
+            t2a = ob(f"t2a.{i}")
+            push(t2a, [(t2, f"g_t2a.{i}"), (rb_outs[2], f"g_t2a.{i}")])
+            xm = ob(f"xm.{i}")
+            push(xm, [(t2a, f"g_xm.{i}")])
+            x_prev = xm
+        xm_lr = ob("xm_lr")
+        push(xm_lr, [(x_prev, f"g_xm.{self.n_ups - 1}")])
+        y_pre = ob("y_pre")
+
+        def _ypre_bp(go, _o=out, _g=go_buf, _dg=dg, _gr=gr, _c=chain,
+                     _xlr=xm_lr, _w=W.conv_post_w):
+            # 触发整条 bwd 图（一次 run 产出全部梯度槽）
+            _commit_chain_br()
+            _gr.set_input(np.ascontiguousarray(np.asarray(go, np.float32)), _g)
+            # 重置累加器槽（g_har/g_x0）——否则跨步累积（图槽持久，
+            # op3 add_inplace 每步叠加残留值 → 训练发散）。
+            for _b, _n in _dg.bwd_zero:
+                _gr.set_input(np.zeros(_n, np.float32), _b)
+            _gr.run(_dg.bwd_gh)
+            return [(_xlr, BatchTensor(_c, _o["post.gx"], np.shape(_xlr))),
+                    (_w, BatchTensor(_c, _o["post.gw"], np.shape(_w)))]
+        tape._push(_ypre_bp, y_pre)
+        return tape.tanh(y_pre)
+
+
 
     def _forward_br(self, tape, z, g, har):
         """阶段H（H5）：dec 前向整链 BatchRunner 两段录制。
@@ -3805,8 +4698,10 @@ class SynthesizerTrnTrain:
         m_p, logs_p = self.enc_p.forward(tape, phone, pitch, x_mask)
         y_mask = sequence_mask_np(spec_lengths, spec.shape[-1])
         tape.mark_const(y_mask)
-        # BUG-017：enc_q 后验采样噪声 randn 若为 None 会 fallback 到全局未播种
-        # np.random → train_main(seed=N) 名义可复现实则不可。用传入 rng 生成。
+        # BUG-017：enc_q 的后验采样噪声 randn 若为 None 会 fallback 到**全局未
+        # 播种 np.random** → train_main(seed=N) 名义可复现实则不可（每步 z 不同，
+        # 训练轨迹发散）。此处用传入的 rng 生成 randn（与 ns 同一随机源），
+        # 保证 seed 全程确定。
         if randn is None:
             randn = rng.standard_normal(
                 (_B, int(self.enc_q.hidden), int(spec.shape[-1]))

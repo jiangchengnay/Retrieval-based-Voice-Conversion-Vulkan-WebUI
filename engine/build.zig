@@ -23,6 +23,8 @@ pub fn build(b: *std.Build) void {
     const matmul16_spv = compileShaderD(b, "matmul", "matmul16", &.{ "RVC_TILE=16" });
     const matmul32_spv = compileShaderD(b, "matmul", "matmul32", &.{ "RVC_TILE=32" });
     const matmul64_spv = compileShaderD(b, "matmul", "matmul64", &.{ "RVC_TILE=64" });
+    const matmul_splitk_spv = compileShaderD(b, "matmul_splitk", "matmul_splitk", &.{});
+    const reduce_slices_spv = compileShaderD(b, "reduce_slices", "reduce_slices", &.{});
     const matmul_f16_16_spv = compileShaderD(b, "matmul_f16", "matmul_f16_16", &.{ "RVC_TILE=16" });
     const matmul_f16_32_spv = compileShaderD(b, "matmul_f16", "matmul_f16_32", &.{ "RVC_TILE=32" });
     const matmul_f16_64_spv = compileShaderD(b, "matmul_f16", "matmul_f16_64", &.{ "RVC_TILE=64" });
@@ -44,6 +46,11 @@ pub fn build(b: *std.Build) void {
     const conv_t2d16_spv = compileShaderD(b, "conv_t2d", "conv_t2d16", &.{ "RVC_TILE=16" });
     const conv_t2d32_spv = compileShaderD(b, "conv_t2d", "conv_t2d32", &.{ "RVC_TILE=32" });
     const conv_t2d64_spv = compileShaderD(b, "conv_t2d", "conv_t2d64", &.{ "RVC_TILE=64" });
+    // P12 实验变体：权重预转置成 [Kdim][C_out] 连续布局（RVC_WT=1）。
+    // 归约顺序不变 → 与默认变体逐位一致，只换 W tile 的 gather 寻址。
+    const conv_t2d16wt_spv = compileShaderD(b, "conv_t2d", "conv_t2d16wt", &.{ "RVC_TILE=16", "RVC_WT=1" });
+    const conv_t2d32wt_spv = compileShaderD(b, "conv_t2d", "conv_t2d32wt", &.{ "RVC_TILE=32", "RVC_WT=1" });
+    const conv_t2d64wt_spv = compileShaderD(b, "conv_t2d", "conv_t2d64wt", &.{ "RVC_TILE=64", "RVC_WT=1" });
     const conv2d16_spv = compileShaderD(b, "conv2d", "conv2d16", &.{ "RVC_TILE=16" });
     const conv2d32_spv = compileShaderD(b, "conv2d", "conv2d32", &.{ "RVC_TILE=32" });
     const conv2d64_spv = compileShaderD(b, "conv2d", "conv2d64", &.{ "RVC_TILE=64" });
@@ -65,9 +72,27 @@ pub fn build(b: *std.Build) void {
     const sub_inplace_spv = compileShaderD(b, "sub_inplace", "sub_inplace", &.{});
     const add_const_spv = compileShaderD(b, "add_const", "add_const", &.{});
     const mul_buf_scalar_spv = compileShaderD(b, "mul_buf_scalar", "mul_buf_scalar", &.{});
+    const div_inplace_spv = compileShaderD(b, "div_inplace", "div_inplace", &.{});
+    const div_buf_scalar_spv = compileShaderD(b, "div_buf_scalar", "div_buf_scalar", &.{});
+    const adamw_fused_spv = compileShaderD(b, "adamw_fused", "adamw_fused", &.{});
+    const nsf_act_bwd_spv = compileShaderD(b, "nsf_act_bwd", "nsf_act_bwd", &.{});
+    const mul_bwd_bcast_spv = compileShaderD(b, "mul_bwd_bcast", "mul_bwd_bcast", &.{});
     const copy_spv = compileShaderD(b, "copy", "copy", &.{});
+    const copy_add_spv = compileShaderD(b, "copy_add", "copy_add", &.{});
     const layernorm_spv = compileShaderD(b, "layernorm", "layernorm", &.{});
+    const layer_norm_bwd_spv = compileShaderD(b, "layer_norm_bwd", "layer_norm_bwd", &.{});
+    const layer_norm_bwd_f32_spv = compileShaderD(b, "layer_norm_bwd", "layer_norm_bwd_f32", &.{ "RVC_F32" });
+    const deweight_norm_bwd_spv = compileShaderD(b, "deweight_norm_bwd", "deweight_norm_bwd", &.{});
+    const deweight_norm_bwd_f32_spv = compileShaderD(b, "deweight_norm_bwd", "deweight_norm_bwd_f32", &.{ "RVC_F32" });
+    const conv_t1d_bwd_spv = compileShaderD(b, "conv_t1d_bwd", "conv_t1d_bwd", &.{});
+    const permute_spv = compileShaderD(b, "permute", "permute", &.{});
+    const bcast_add_spv = compileShaderD(b, "bcast", "bcast_add", &.{ "RVC_OP=1" });
+    const bcast_mul_spv = compileShaderD(b, "bcast", "bcast_mul", &.{ "RVC_OP=2" });
+    const pad_spv = compileShaderD(b, "pad", "pad", &.{});
+    const slice_fwd_spv = compileShaderD(b, "slice_fwd", "slice_fwd", &.{});
+    const matmul_batched_tb_spv = compileShaderD(b, "matmul_batched_tb", "matmul_batched_tb", &.{});
     const softmax_spv = compileShaderD(b, "softmax", "softmax", &.{});
+    const softmax_bwd_spv = compileShaderD(b, "softmax_bwd", "softmax_bwd", &.{});
     const rmsnorm_spv = compileShaderD(b, "rmsnorm", "rmsnorm", &.{});
     const gelu_spv = compileShaderD(b, "gelu", "gelu", &.{});
     const bias_add_spv = compileShaderD(b, "bias_add", "bias_add", &.{});
@@ -84,10 +109,14 @@ pub fn build(b: *std.Build) void {
     const leaky_bwd_spv = compileShaderD(b, "leaky_bwd", "leaky_bwd", &.{});
     const activation_bwd_spv = compileShaderD(b, "activation_bwd", "activation_bwd", &.{});
     const activation_fwd_spv = compileShaderD(b, "activation_fwd", "activation_fwd", &.{});
+    const gelu_bwd_spv = compileShaderD(b, "gelu_bwd", "gelu_bwd", &.{});
     const mul_bwd_spv = compileShaderD(b, "mul_bwd", "mul_bwd", &.{});
     const slice_bwd_spv = compileShaderD(b, "slice_bwd", "slice_bwd", &.{});
     const gru_spv = compileShaderD(b, "gru", "gru", &.{});
     const gru_sync_spv = compileShaderD(b, "gru_sync", "gru_sync", &.{});
+    const exp_spv = compileShaderD(b, "exp", "exp", &.{});
+    const concat_spv = compileShaderD(b, "concat", "concat", &.{});
+    const flip_spv = compileShaderD(b, "flip", "flip", &.{});
 
     // Stage compiled SPIR-V into one anonymous module so `@embedFile`
     // can reach it. SPIR-V must be 4-byte aligned for Vulkan's pCode —
@@ -97,6 +126,8 @@ pub fn build(b: *std.Build) void {
     _ = wf.addCopyFile(matmul16_spv, "matmul16.spv");
     _ = wf.addCopyFile(matmul32_spv, "matmul32.spv");
     _ = wf.addCopyFile(matmul64_spv, "matmul64.spv");
+    _ = wf.addCopyFile(matmul_splitk_spv, "matmul_splitk.spv");
+    _ = wf.addCopyFile(reduce_slices_spv, "reduce_slices.spv");
     _ = wf.addCopyFile(matmul_f16_16_spv, "matmul_f16_16.spv");
     _ = wf.addCopyFile(matmul_f16_32_spv, "matmul_f16_32.spv");
     _ = wf.addCopyFile(matmul_f16_64_spv, "matmul_f16_64.spv");
@@ -113,6 +144,9 @@ pub fn build(b: *std.Build) void {
     _ = wf.addCopyFile(conv_t2d16_spv, "conv_t2d16.spv");
     _ = wf.addCopyFile(conv_t2d32_spv, "conv_t2d32.spv");
     _ = wf.addCopyFile(conv_t2d64_spv, "conv_t2d64.spv");
+    _ = wf.addCopyFile(conv_t2d16wt_spv, "conv_t2d16wt.spv");
+    _ = wf.addCopyFile(conv_t2d32wt_spv, "conv_t2d32wt.spv");
+    _ = wf.addCopyFile(conv_t2d64wt_spv, "conv_t2d64wt.spv");
     _ = wf.addCopyFile(conv2d16_spv, "conv2d16.spv");
     _ = wf.addCopyFile(conv2d32_spv, "conv2d32.spv");
     _ = wf.addCopyFile(conv2d64_spv, "conv2d64.spv");
@@ -133,9 +167,28 @@ pub fn build(b: *std.Build) void {
     _ = wf.addCopyFile(sub_inplace_spv, "sub_inplace.spv");
     _ = wf.addCopyFile(add_const_spv, "add_const.spv");
     _ = wf.addCopyFile(mul_buf_scalar_spv, "mul_buf_scalar.spv");
+    _ = wf.addCopyFile(div_inplace_spv, "div_inplace.spv");
+    _ = wf.addCopyFile(div_buf_scalar_spv, "div_buf_scalar.spv");
+    _ = wf.addCopyFile(adamw_fused_spv, "adamw_fused.spv");
+    _ = wf.addCopyFile(nsf_act_bwd_spv, "nsf_act_bwd.spv");
+    _ = wf.addCopyFile(mul_bwd_bcast_spv, "mul_bwd_bcast.spv");
     _ = wf.addCopyFile(copy_spv, "copy.spv");
+    _ = wf.addCopyFile(copy_add_spv, "copy_add.spv");
     _ = wf.addCopyFile(layernorm_spv, "layernorm.spv");
+
+    _ = wf.addCopyFile(layer_norm_bwd_spv, "layer_norm_bwd.spv");
+    _ = wf.addCopyFile(layer_norm_bwd_f32_spv, "layer_norm_bwd_f32.spv");
+    _ = wf.addCopyFile(deweight_norm_bwd_spv, "deweight_norm_bwd.spv");
+    _ = wf.addCopyFile(deweight_norm_bwd_f32_spv, "deweight_norm_bwd_f32.spv");
+    _ = wf.addCopyFile(conv_t1d_bwd_spv, "conv_t1d_bwd.spv");
+    _ = wf.addCopyFile(permute_spv, "permute.spv");
+    _ = wf.addCopyFile(bcast_add_spv, "bcast_add.spv");
+    _ = wf.addCopyFile(bcast_mul_spv, "bcast_mul.spv");
+    _ = wf.addCopyFile(pad_spv, "pad.spv");
+    _ = wf.addCopyFile(slice_fwd_spv, "slice_fwd.spv");
+    _ = wf.addCopyFile(matmul_batched_tb_spv, "matmul_batched_tb.spv");
     _ = wf.addCopyFile(softmax_spv, "softmax.spv");
+    _ = wf.addCopyFile(softmax_bwd_spv, "softmax_bwd.spv");
     _ = wf.addCopyFile(rmsnorm_spv, "rmsnorm.spv");
     _ = wf.addCopyFile(gelu_spv, "gelu.spv");
     _ = wf.addCopyFile(bias_add_spv, "bias_add.spv");
@@ -152,14 +205,20 @@ pub fn build(b: *std.Build) void {
     _ = wf.addCopyFile(leaky_bwd_spv, "leaky_bwd.spv");
     _ = wf.addCopyFile(activation_bwd_spv, "activation_bwd.spv");
     _ = wf.addCopyFile(activation_fwd_spv, "activation_fwd.spv");
+    _ = wf.addCopyFile(gelu_bwd_spv, "gelu_bwd.spv");
     _ = wf.addCopyFile(mul_bwd_spv, "mul_bwd.spv");
     _ = wf.addCopyFile(slice_bwd_spv, "slice_bwd.spv");
     _ = wf.addCopyFile(gru_spv, "gru.spv");
     _ = wf.addCopyFile(gru_sync_spv, "gru_sync.spv");
+    _ = wf.addCopyFile(exp_spv, "exp.spv");
+    _ = wf.addCopyFile(concat_spv, "concat.spv");
+    _ = wf.addCopyFile(flip_spv, "flip.spv");
     const shader_mod = wf.add("shaders.zig",
         \\pub const matmul16 align(4) = @embedFile("matmul16.spv").*;
         \\pub const matmul32 align(4) = @embedFile("matmul32.spv").*;
         \\pub const matmul64 align(4) = @embedFile("matmul64.spv").*;
+        \\pub const matmul_splitk align(4) = @embedFile("matmul_splitk.spv").*;
+        \\pub const reduce_slices align(4) = @embedFile("reduce_slices.spv").*;
         \\pub const matmul_f16_16 align(4) = @embedFile("matmul_f16_16.spv").*;
         \\pub const matmul_f16_32 align(4) = @embedFile("matmul_f16_32.spv").*;
         \\pub const matmul_f16_64 align(4) = @embedFile("matmul_f16_64.spv").*;
@@ -178,6 +237,9 @@ pub fn build(b: *std.Build) void {
         \\pub const conv_t2d16 align(4) = @embedFile("conv_t2d16.spv").*;
         \\pub const conv_t2d32 align(4) = @embedFile("conv_t2d32.spv").*;
         \\pub const conv_t2d64 align(4) = @embedFile("conv_t2d64.spv").*;
+        \\pub const conv_t2d16wt align(4) = @embedFile("conv_t2d16wt.spv").*;
+        \\pub const conv_t2d32wt align(4) = @embedFile("conv_t2d32wt.spv").*;
+        \\pub const conv_t2d64wt align(4) = @embedFile("conv_t2d64wt.spv").*;
         \\pub const conv2d16 align(4) = @embedFile("conv2d16.spv").*;
         \\pub const conv2d32 align(4) = @embedFile("conv2d32.spv").*;
         \\pub const conv2d64 align(4) = @embedFile("conv2d64.spv").*;
@@ -196,9 +258,27 @@ pub fn build(b: *std.Build) void {
         \\pub const sub_inplace align(4) = @embedFile("sub_inplace.spv").*;
         \\pub const add_const align(4) = @embedFile("add_const.spv").*;
         \\pub const mul_buf_scalar align(4) = @embedFile("mul_buf_scalar.spv").*;
+        \\pub const div_inplace align(4) = @embedFile("div_inplace.spv").*;
+        \\pub const div_buf_scalar align(4) = @embedFile("div_buf_scalar.spv").*;
+        \\pub const adamw_fused align(4) = @embedFile("adamw_fused.spv").*;
+        \\pub const nsf_act_bwd align(4) = @embedFile("nsf_act_bwd.spv").*;
+        \\pub const mul_bwd_bcast align(4) = @embedFile("mul_bwd_bcast.spv").*;
         \\pub const copy align(4) = @embedFile("copy.spv").*;
+        \\pub const copy_add align(4) = @embedFile("copy_add.spv").*;
         \\pub const layernorm align(4) = @embedFile("layernorm.spv").*;
+        \\pub const layer_norm_bwd align(4) = @embedFile("layer_norm_bwd.spv").*;
+        \\pub const layer_norm_bwd_f32 align(4) = @embedFile("layer_norm_bwd_f32.spv").*;
+        \\pub const deweight_norm_bwd align(4) = @embedFile("deweight_norm_bwd.spv").*;
+        \\pub const deweight_norm_bwd_f32 align(4) = @embedFile("deweight_norm_bwd_f32.spv").*;
+        \\pub const conv_t1d_bwd align(4) = @embedFile("conv_t1d_bwd.spv").*;
+        \\pub const permute align(4) = @embedFile("permute.spv").*;
+        \\pub const bcast_add align(4) = @embedFile("bcast_add.spv").*;
+        \\pub const bcast_mul align(4) = @embedFile("bcast_mul.spv").*;
+        \\pub const pad align(4) = @embedFile("pad.spv").*;
+        \\pub const slice_fwd align(4) = @embedFile("slice_fwd.spv").*;
+        \\pub const matmul_batched_tb align(4) = @embedFile("matmul_batched_tb.spv").*;
         \\pub const softmax align(4) = @embedFile("softmax.spv").*;
+        \\pub const softmax_bwd align(4) = @embedFile("softmax_bwd.spv").*;
         \\pub const rmsnorm align(4) = @embedFile("rmsnorm.spv").*;
         \\pub const gelu align(4) = @embedFile("gelu.spv").*;
         \\pub const bias_add align(4) = @embedFile("bias_add.spv").*;
@@ -214,11 +294,15 @@ pub fn build(b: *std.Build) void {
         \\pub const leaky_bwd align(4) = @embedFile("leaky_bwd.spv").*;
         \\pub const activation_bwd align(4) = @embedFile("activation_bwd.spv").*;
         \\pub const activation_fwd align(4) = @embedFile("activation_fwd.spv").*;
+        \\pub const gelu_bwd align(4) = @embedFile("gelu_bwd.spv").*;
         \\pub const mul_bwd align(4) = @embedFile("mul_bwd.spv").*;
         \\pub const slice_bwd align(4) = @embedFile("slice_bwd.spv").*;
         \\pub const gating_bwd align(4) = @embedFile("gating_bwd.spv").*;
         \\pub const gru align(4) = @embedFile("gru.spv").*;
         \\pub const gru_sync align(4) = @embedFile("gru_sync.spv").*;
+        \\pub const exp align(4) = @embedFile("exp.spv").*;
+        \\pub const concat align(4) = @embedFile("concat.spv").*;
+        \\pub const flip align(4) = @embedFile("flip.spv").*;
     );
 
     // ── Vulkan SDK resolution (mirrors valkyr build.zig:350-440) ──

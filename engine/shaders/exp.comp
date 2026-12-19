@@ -1,0 +1,20 @@
+// Exp forward — o[i] = exp(x[i]). One thread per element.
+// 语义 = AutogradTape.exp / numpy exp。bit-exact 于同设备（GPU vs GPU）；
+// vs CPU numpy 差 ≤1 ULP（transcendental，见 C_encq_flow_gap.md 风险1）。
+// 逐元素一线程，grid gx = ceilDiv(n, 256)。
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BX { float x[]; };
+layout(set = 0, binding = 1) buffer BO { float o[]; };
+
+layout(push_constant) uniform PC {
+    uint n;
+} pc;
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.n) return;
+    o[i] = exp(x[i]);
+}

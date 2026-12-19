@@ -260,6 +260,9 @@ def _load_dll() -> tuple[ctypes.CDLL | None, str]:
     dll.rvc_batch_wait.argtypes = [I64]
     dll.rvc_batch_discard.restype = I32
     dll.rvc_batch_discard.argtypes = [I64]
+    # K-332: fused AdamW step (4 buffer handles + 10 u32 push)
+    dll.rvc_batch_add_adamw_fused.restype = I32
+    dll.rvc_batch_add_adamw_fused.argtypes = [I64] * 5 + [ctypes.c_uint32] * 10
     dll.rvc_ts_stats.restype = I32
     dll.rvc_ts_stats.argtypes = [I64, ctypes.POINTER(I64), ctypes.POINTER(I64)]
     dll.rvc_ts_reset.restype = I32
@@ -276,6 +279,10 @@ def _load_dll() -> tuple[ctypes.CDLL | None, str]:
     dll.rvc_probe_extensions.argtypes = [I64, CHAR_PTR, I64]
     dll.rvc_last_error.restype = I32
     dll.rvc_last_error.argtypes = [CHAR_PTR, I64]
+    # 设备 compute limits 查询（旧 DLL 无此符号时跳过绑定）。
+    if hasattr(dll, "rvc_device_limits"):
+        dll.rvc_device_limits.restype = I32
+        dll.rvc_device_limits.argtypes = [I64] + [ctypes.POINTER(I64)] * 5
     return dll, ""
 
 

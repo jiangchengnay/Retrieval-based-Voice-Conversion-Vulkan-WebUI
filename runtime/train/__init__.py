@@ -10,4 +10,4 @@
     - extract_f0   FeatureInput / extract_feature_dir（对齐 train/dataset/extract_f0.py）
 """
 
-__version__ = "0.0.1"
+__version__ = "0.1.0"

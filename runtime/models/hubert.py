@@ -11,7 +11,7 @@
     LayerNorm**——官方 RVC infer/vc/pipeline.py 直接喂原始音频（hubert_base/
     preprocessor_config.json do_normalize: false）；此前对该输入做强制的整段
     z-score LayerNorm（_normalize_for_hubert），导致 hubert 特征相对官方体系
-    偏差 ~38%，是"咬字不清"根因之一，已移除。
+    偏差 ~38%，是"咬字不清"根因之一，已移除（详见 docs/优化主线计划.md B5 节）。
 
     1. 特征提取 conv 栈（7 层，全部 valid 卷积、无 padding、无 bias）:
        conv0: Conv1d(1→512, k=10, s=5) → GroupNorm(512 组, eps=1e-5) → GELU

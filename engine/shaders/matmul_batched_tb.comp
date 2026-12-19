@@ -1,0 +1,76 @@
+// Batched matmul with trans_b: C[b] = A[b] @ B[b]^T.
+//   A[b]: [M, K], B[b]: [N, K] (trans_b — B stored row-major [N,K]),
+//   C[b]: [M, N]. batch b at offset b*M*K / b*N*K / b*M*N.
+// TILE=16 (16x16 output tile, 256 threads, 1 output/thread). Grid:
+// gx = ceil(N/16), gy = ceil(M/16), gz = batch.
+// Standard tiled matmul; B tile loaded transposed (sB[k][n] = B[z, n, k]).
+// Accumulation order matches op1 matmul (k-blocked, KB=16) — same f32 MAC
+// order, so within 1e-6 of the f64 numpy reference.
+#version 450
+
+#define TS 16
+#define KB 16
+
+layout(local_size_x = TS, local_size_y = TS, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BA { float a[]; };  // [batch, M, K]
+layout(set = 0, binding = 1) readonly buffer BB { float b[]; };  // [batch, N, K] (trans_b)
+layout(set = 0, binding = 2) buffer BC { float c[]; };           // [batch, M, N]
+
+layout(push_constant) uniform PC {
+    uint batch;
+    uint M;
+    uint K;
+    uint N;
+} pc;
+
+shared float sA[TS][KB + 1];
+shared float sB[KB][TS];
+
+void main() {
+    const uint lx = gl_LocalInvocationID.x;
+    const uint ly = gl_LocalInvocationID.y;
+    const uint tid = ly * TS + lx;
+    const uint z = gl_WorkGroupID.z;
+    if (z >= pc.batch) return;
+
+    const uint tr = gl_WorkGroupID.y;
+    const uint tc = gl_WorkGroupID.x;
+    const uint rowBase = tr * TS;
+    const uint colBase = tc * TS;
+
+    const uint a_off = z * pc.M * pc.K;
+    const uint b_off = z * pc.N * pc.K;
+    const uint c_off = z * pc.M * pc.N;
+
+    float acc = 0.0;
+    for (uint kt = 0u; kt < pc.K; kt += KB) {
+        // sA[r][cc] = A[rowBase+r, kt+cc]
+        for (uint t = 0u; t < 1u; t++) {
+            const uint e = tid;
+            const uint r = e >> 4u;
+            const uint cc = e & 15u;
+            const uint row = rowBase + r;
+            const uint kk = kt + cc;
+            sA[r][cc] = (row < pc.M && kk < pc.K) ? a[a_off + row * pc.K + kk] : 0.0;
+        }
+        // sB[k][n] = B[colBase+n, kt+k]  (trans_b: read B's [N,K] layout)
+        for (uint t = 0u; t < 1u; t++) {
+            const uint e = tid;
+            const uint k = e >> 4u;
+            const uint nn = e & 15u;
+            const uint col = colBase + nn;
+            const uint kk = kt + k;
+            sB[k][nn] = (kk < pc.K && col < pc.N) ? b[b_off + col * pc.K + kk] : 0.0;
+        }
+        barrier();
+        for (uint kk = 0u; kk < KB; kk++) {
+            const float av = sA[ly][kk];
+            acc += av * sB[kk][lx];
+        }
+        barrier();
+    }
+    const uint ro = rowBase + ly;
+    const uint co = colBase + lx;
+    if (ro < pc.M && co < pc.N) c[c_off + ro * pc.N + co] = acc;
+}

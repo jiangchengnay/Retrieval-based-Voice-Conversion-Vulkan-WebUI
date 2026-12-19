@@ -20,7 +20,7 @@
 当前检索层只实现 L2（retrieval.py:111 注释"先支持 L2"）。因此写出器**只接受
 L2（faiss metric_type=1）**：输入 IP（metric_type=0）或其它度量（>1，如 L1≈2）
 时**显式抛 NotImplementedError**（绝不静默写成 L2，避免下游拿到错误语义的
-索引造成静默检索错误）。
+索引造成静默检索错误）。语义差异见 docs/风险/01-问题清单.md P-RET-001/002。
 
 二进制布局（小端；x86_64 下 idx_t=size_t=8 字节；与 reader 的读取布局严格互逆）：
 
@@ -100,7 +100,7 @@ def _metric_code(metric) -> int:
             return _METRIC_L2
     raise NotImplementedError(
         "faiss_writer 仅支持写出 L2 度量索引（faiss metric_type=1，IP=0 / "
-        "L1≈2 等其它度量当前检索层未实现，"
+        "L1≈2 等其它度量当前检索层未实现，见 docs/风险/01-问题清单.md "
         "P-RET-001/002）。收到 metric=%r；为避免静默写入错误度量语义，"
         "显式拒绝写出。" % (metric,))
 
